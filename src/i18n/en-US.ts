@@ -409,5 +409,7 @@ export const enUS: Dict = {
     resetProxy: "Emergency Reset Proxy",
     resetProxyDesc: "Clear Windows system proxy settings immediately to restore direct connectivity.",
     dataDir: "Data Directory",
+    aboutTitle: "AdGod for Windows",
+    aboutVersion: "Version 1.0.0 · Built with Tauri, Rust, and React",
   },
 };

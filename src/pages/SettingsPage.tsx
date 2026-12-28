@@ -630,9 +630,9 @@ export function SettingsPage({
           </div>
 
           <div className="card">
-            <div className="row-title">AdGod for Windows 11</div>
+            <div className="row-title">{dict.settings.aboutTitle}</div>
             <div className="row-desc" style={{ marginTop: 4 }}>
-              Version 1.0.0 · Tauri v2 + Rust (Hyper 1 / Tokio-Rustls / Rcgen / Adblock-Rust / Hickory DNS / SQLite) + React 19
+              {dict.settings.aboutVersion}
             </div>
             <div className="mono selectable" style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 10 }}>
               {dict.settings.dataDir}: {snapshot.dataDir}
