@@ -28,9 +28,11 @@ AdGod 是一个面向 Windows 的桌面广告拦截与隐私防护工具，使�
 
 关闭 AdGod 的保护功能后，已经安装的根证书不会自动删除。需要时请在设置中单独卸载 AdGod 根 CA。
 
-## Firefox 自动信任 Windows 根证书
+## 浏览器根证书信任
 
-设置中的“让 Firefox 自动信任 Windows 根证书”用于启用 Firefox 的 `ImportEnterpriseRoots` 行为，让 Firefox 读取当前 Windows 用户的根证书存储。
+导入 AdGod 根证书后，Chrome 和 Edge 通常会直接使用 Windows 当前用户的根证书存储，打开浏览器即可使用 HTTPS 过滤。
+
+Firefox 默认不会自动读取 Windows 根证书存储。设置中的“让 Firefox 自动信任 Windows 根证书”用于启用 Firefox 的 `ImportEnterpriseRoots` 行为，让 Firefox 读取当前 Windows 用户的根证书存储。因此，Firefox 还需要开启该设置并完全重启浏览器后才能使用 AdGod 根证书。
 
 AdGod 会按以下顺序处理：
 
@@ -49,7 +51,7 @@ AdGod 会按以下顺序处理：
 
 3. 关闭该设置时，AdGod 会删除自己写入的配置内容。
 
-不需要另外运行 `.bat`、`.ps1` 或 `.js` 配套脚本。`user.js` 是 AdGod 在运行时自动维护的 Firefox 配置文件。启用或关闭后，请完全退出并重新启动 Firefox。
+不需要另外运行 `.bat`、`.ps1` 或 `.js` 配套脚本。`user.js` 是 AdGod 在运行时自动维护的 Firefox 配置文件。启用或关闭后，请完全退出并重新启动 Firefox。Chrome 和 Edge 一般不需要这一步。
 
 如果 Firefox 使用了企业管理策略、配置文件目录不可写，或者 Firefox 配置目录尚未创建，自动设置仍可能无法生效。此时可以在 Firefox 的 `about:config` 中检查 `security.enterprise_roots.enabled`，或手动导入 AdGod 导出的 `.crt` 文件。
 
@@ -163,7 +165,7 @@ AdGod 按现状提供，仅供学习、研究和个人使用。使用者应自�
 
 ## 致谢
 
-- 感谢原作者及原始项目 [lhflowersbloom/AdGod](https://github.com/lhflowersbloom/AdGod) 提供项目基础、设计思路和已有实现。
+- 本项目 fork 自原作者的 [lhflowersbloom/AdGod](https://github.com/lhflowersbloom/AdGod)，感谢原作者提供项目基础、设计思路和已有实现；本仓库在此基础上继续开发和维护。
 - 感谢 [OpenCode](https://opencode.ai/) 提供代码协作与工程辅助环境。
 - 感谢 GPT-6.3 Astra 协助本次代码重构、问题分析、文档整理和验证工作。
 
