@@ -32,28 +32,18 @@ AdGod 是一个面向 Windows 的桌面广告拦截与隐私防护工具，使�
 
 导入 AdGod 根证书后，Chrome 和 Edge 通常会直接使用 Windows 当前用户的根证书存储，打开浏览器即可使用 HTTPS 过滤。
 
-Firefox 默认不会自动读取 Windows 根证书存储。设置中的“让 Firefox 自动信任 Windows 根证书”用于启用 Firefox 的 `ImportEnterpriseRoots` 行为，让 Firefox 读取当前 Windows 用户的根证书存储。因此，Firefox 还需要开启该设置并完全重启浏览器后才能使用 AdGod 根证书。
+Firefox 默认不读取 Windows 根证书。开启“让 Firefox 自动信任 Windows 根证书”后，完全重启 Firefox 即可生效。
 
-AdGod 会按以下顺序处理：
-
-1. 首先写入当前用户的 Firefox 企业策略：
+AdGod 优先写入当前用户的 Firefox 企业策略：
 
    ```text
    HKCU\Software\Policies\Mozilla\Firefox\Certificates
    ImportEnterpriseRoots = 1
    ```
 
-2. 如果安装 MSI 后注册表键因权限或策略限制返回 `os error 5（拒绝访问）`，AdGod 会自动回退到当前用户 Firefox 配置目录中的 `user.js`，写入：
+如果注册表写入被拒绝，程序会自动改写 Firefox 配置目录中的 `user.js`。不需要手动运行配套脚本；关闭设置时，AdGod 会清理自己写入的内容。
 
-   ```js
-   user_pref("security.enterprise_roots.enabled", true);
-   ```
-
-3. 关闭该设置时，AdGod 会删除自己写入的配置内容。
-
-不需要另外运行 `.bat`、`.ps1` 或 `.js` 配套脚本。`user.js` 是 AdGod 在运行时自动维护的 Firefox 配置文件。启用或关闭后，请完全退出并重新启动 Firefox。Chrome 和 Edge 一般不需要这一步。
-
-如果 Firefox 使用了企业管理策略、配置文件目录不可写，或者 Firefox 配置目录尚未创建，自动设置仍可能无法生效。此时可以在 Firefox 的 `about:config` 中检查 `security.enterprise_roots.enabled`，或手动导入 AdGod 导出的 `.crt` 文件。
+如果设置未生效，可在 Firefox 的 `about:config` 中检查 `security.enterprise_roots.enabled`，或手动导入 AdGod 导出的 `.crt` 文件。
 
 ## 权限、安全与隐私
 
