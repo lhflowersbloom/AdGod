@@ -155,9 +155,8 @@ AdGod 按现状提供，仅供学习、研究和个人使用。使用者应自�
 
 ## 致谢
 
-- 本项目 fork 自原作者的 [lhflowersbloom/AdGod](https://github.com/lhflowersbloom/AdGod)，感谢原作者提供项目基础、设计思路和已有实现；本仓库在此基础上继续开发和维护。
-- 感谢 [OpenCode](https://opencode.ai/) 提供代码协作与工程辅助环境。
-- 感谢 GPT-6.3 Astra 协助本次代码重构、问题分析、文档整理和验证工作。
+- 本项目 fork 自原作者的 [IHaveForgetten/AdGod](https://github.com/IHaveForgetten/AdGod)，感谢原作者提供项目基础、设计思路和已有实现；本仓库在此基础上继续开发和维护。
+- 感谢 [OpenCode](https://opencode.ai/) 与 GPT-6.3 Astra 协助本次代码重构、问题分析、文档整理和验证工作。
 
 第三方依赖和规则内容仍以各自项目的许可证、版权声明和使用条款为准。
 
