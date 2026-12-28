@@ -143,6 +143,7 @@ pub struct BridgeServer {
     running: Arc<AsyncMutex<Option<RunningBridge>>>,
     active_port: Arc<AtomicU16>,
     active_flag: Arc<AtomicBool>,
+    protocol_secret: Arc<String>,
 }
 
 impl Default for BridgeServer {
@@ -157,7 +158,12 @@ impl BridgeServer {
             running: Arc::new(AsyncMutex::new(None)),
             active_port: Arc::new(AtomicU16::new(18081)),
             active_flag: Arc::new(AtomicBool::new(false)),
+            protocol_secret: Arc::new(format!("{}", Uuid::new_v4())),
         }
+    }
+
+    pub fn protocol_secret(&self) -> &str {
+        self.protocol_secret.as_str()
     }
 
     pub fn status(&self) -> (bool, u16) {
@@ -341,9 +347,17 @@ fn is_allowed_host(host: &str) -> bool {
 
 fn is_extension_origin(origin: &str) -> bool {
     let lower = origin.trim().to_ascii_lowercase();
-    lower.starts_with("chrome-extension://")
-        || lower.starts_with("moz-extension://")
-        || lower.starts_with("edge-extension://")
+    let Some((scheme, rest)) = lower.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "chrome-extension" | "moz-extension" | "edge-extension") {
+        return false;
+    }
+    // An extension origin is an opaque ID. Reject userinfo, paths and ports;
+    // this prevents a normal website origin from being smuggled through here.
+    !rest.is_empty()
+        && !rest.contains(['/', '?', '#', '@', ':'])
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn is_valid_client_header(value: &str) -> bool {
@@ -357,6 +371,7 @@ fn is_valid_client_header(value: &str) -> bool {
 fn validate_request_security(
     method: &Method,
     headers: &HeaderMap,
+    state: &AppState,
 ) -> Result<Option<String>, &'static str> {
     if let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) {
         if !is_allowed_host(host) {
@@ -379,6 +394,15 @@ fn validate_request_security(
 
     if *method == Method::OPTIONS {
         return Ok(allowed_origin);
+    }
+
+    let protocol_secret = headers
+        .get("x-adgod-bridge")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if protocol_secret != state.bridge.protocol_secret() {
+        return Err("Invalid bridge protocol secret");
     }
 
     let valid_client = headers
@@ -468,7 +492,7 @@ fn attach_cors_headers(builder: hyper::http::response::Builder, origin: Option<&
             .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
             .header(
                 ACCESS_CONTROL_ALLOW_HEADERS,
-                "Content-Type, X-AdGod-Client, X-AdGod-Mode",
+                "Content-Type, X-AdGod-Client, X-AdGod-Mode, X-AdGod-Bridge",
             )
             .header("Access-Control-Max-Age", "600");
     }
@@ -493,6 +517,16 @@ fn error_response(status: StatusCode, message: &str, origin: Option<&str>) -> Re
 }
 
 async fn read_json_body<T: for<'de> Deserialize<'de>>(req: Request<Incoming>) -> Result<T, String> {
+    if let Some(length) = req.headers().get(hyper::header::CONTENT_LENGTH) {
+        let length = length
+            .to_str()
+            .map_err(|_| "Invalid Content-Length".to_string())?
+            .parse::<usize>()
+            .map_err(|_| "Invalid Content-Length".to_string())?;
+        if length > MAX_BODY_BYTES {
+            return Err("Request body too large".into());
+        }
+    }
     let collected = req
         .into_body()
         .collect()
@@ -530,7 +564,7 @@ async fn handle_request(
     bridge_port: u16,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
-    let origin = match validate_request_security(&method, req.headers()) {
+    let origin = match validate_request_security(&method, req.headers(), &state) {
         Ok(orig) => orig,
         Err(msg) => return error_response(StatusCode::FORBIDDEN, msg, None),
     };
@@ -842,6 +876,7 @@ mod tests {
     }
 
     async fn send_raw_http(
+        state: &AppState,
         port: u16,
         method: &str,
         path: &str,
@@ -849,7 +884,7 @@ mod tests {
         body: &str,
     ) -> (u16, String, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+        let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nX-AdGod-Bridge: {}\r\n", state.bridge.protocol_secret());
         for (k, v) in headers {
             raw.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -902,6 +937,7 @@ mod tests {
 
         // 1. Disallowed website Origin MUST be rejected with 403
         let (status, _, _) = send_raw_http(
+            &state,
             port,
             "GET",
             "/api/v1/status",
@@ -913,6 +949,7 @@ mod tests {
 
         // 2. Valid extension Origin + client header -> 200, CORS echoed, heartbeat stored
         let (status, head, body) = send_raw_http(
+            &state,
             port,
             "GET",
             "/api/v1/status?domain=example.com",
@@ -935,6 +972,7 @@ mod tests {
 
         // 3. POST /api/v1/allowlist -> subdomain reflects siteAllowlisted: true
         let (status, _, body) = send_raw_http(
+            &state,
             port,
             "POST",
             "/api/v1/allowlist",
@@ -947,6 +985,7 @@ mod tests {
         assert_eq!(val["siteAllowlisted"], true);
 
         let (status, _, body) = send_raw_http(
+            &state,
             port,
             "GET",
             "/api/v1/status?domain=sub.example.com",
@@ -960,6 +999,7 @@ mod tests {
 
         // 4. POST /api/v1/rules adds once and deduplicates on second call
         let (status, _, body) = send_raw_http(
+            &state,
             port,
             "POST",
             "/api/v1/rules",
@@ -972,6 +1012,7 @@ mod tests {
         assert_eq!(val["added"], true);
 
         let (status, _, body) = send_raw_http(
+            &state,
             port,
             "POST",
             "/api/v1/rules",
@@ -985,6 +1026,7 @@ mod tests {
 
         // 5. POST /api/v1/sync performs union merge in both directions
         let (status, _, body) = send_raw_http(
+            &state,
             port,
             "POST",
             "/api/v1/sync",

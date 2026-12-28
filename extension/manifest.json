@@ -4,6 +4,7 @@
   "name": "AdGod AdBlocker",
   "version": "1.0.0",
   "description": "AdGuard-inspired Manifest V3 ad blocker, privacy shield, cosmetic element picker, and userscript manager.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvqXobU6zmVXI7V7F6Zdw0W1xK3Hn+Dstn9/vgzvdzaIaGmGEEoZZXIjLSF/5jh6oage1och2wIkb0Pw2Vea6eEZB9rAfKULGzFeij46thpAWMwzefR6eqJETNiMHu+P2k8WjR2UrczYTivqwCbsSWXtI0mw6nYiccaos3M6GP6dGwG+lg924Bjr0+OeWa3RV0S9KHNNwM3M5ILwi+995uVHPBZVTxPY3qw8IMr9ggI+3O/j1uv8HqraLEOiYJcsr8UWTABKCXG7VDMLjH/nAswzuMjh8ZVeK7oDeAZxPT3z+rs0fL+h9qHw4c61pLbTtPwpPeEirg29pEsAVYpydSQIDAQAB",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
@@ -34,7 +35,8 @@
     "scripting",
     "contextMenus",
     "alarms",
-    "userScripts"
+    "userScripts",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "http://*/*",

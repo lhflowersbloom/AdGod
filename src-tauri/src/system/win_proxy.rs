@@ -8,6 +8,8 @@ pub struct ProxyBackup {
     pub proxy_enable: u32,
     pub proxy_server: Option<String>,
     pub proxy_override: Option<String>,
+    #[serde(default)]
+    pub adgod_target: Option<String>,
 }
 
 const DEFAULT_OVERRIDE: &str =
@@ -44,6 +46,7 @@ mod imp {
             proxy_enable,
             proxy_server,
             proxy_override,
+            adgod_target: None,
         })
     }
 
@@ -140,7 +143,9 @@ pub fn enable_system_proxy(data_dir: &Path, host: &str, port: u16) -> Result<(),
         let backup_path = data_dir.join("proxy_backup.json");
         let current = imp::read_current()?;
         if !imp::is_pointing_to_local(&current, host, port) && !backup_path.exists() {
-            let json = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
+            let mut backup = current.clone();
+            backup.adgod_target = Some(format!("{host}:{port}"));
+            let json = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
             let _ = fs::write(&backup_path, json);
         }
         let existing_override = fs::read_to_string(&backup_path)
@@ -195,6 +200,21 @@ pub fn restore_system_proxy(data_dir: &Path) -> Result<(), String> {
         let backup_path = data_dir.join("proxy_backup.json");
         if let Ok(raw) = fs::read_to_string(&backup_path) {
             if let Ok(backup) = serde_json::from_str::<ProxyBackup>(&raw) {
+                if let Ok(current) = imp::read_current() {
+                    if backup
+                        .adgod_target
+                        .as_deref()
+                        .map(|target| {
+                            current.proxy_enable == 1
+                                && current.proxy_server.as_deref() == Some(target)
+                        })
+                        != Some(true)
+                    {
+                        tracing::warn!("Windows proxy changed outside AdGod; preserving current settings");
+                        let _ = fs::remove_file(&backup_path);
+                        return Ok(());
+                    }
+                }
                 imp::write_proxy(
                     backup.proxy_enable,
                     backup.proxy_server.as_deref(),

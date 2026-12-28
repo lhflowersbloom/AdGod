@@ -14,6 +14,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use time::{Duration, OffsetDateTime};
 
+#[cfg(target_os = "windows")]
+fn protect_private_key(raw: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
+    let mut input = CRYPT_INTEGER_BLOB { cbData: raw.len() as u32, pbData: raw.as_ptr() as *mut u8 };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(&input, windows::core::PCWSTR::null(), None, None, None, 0, &mut output)
+            .map_err(|e| format!("保护 CA 私钥失败: {e}"))?;
+        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut _)));
+        Ok(result)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn unprotect_private_key(raw: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB { cbData: raw.len() as u32, pbData: raw.as_ptr() as *mut u8 };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(&input, None, None, None, None, 0, &mut output)
+            .map_err(|e| format!("解密 CA 私钥失败: {e}"))?;
+        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut _)));
+        Ok(result)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CertStatus {
@@ -102,7 +134,11 @@ impl CertificateAuthority {
         let cert_der = cert.der().to_vec();
 
         fs::write(cert_path, &cert_pem).map_err(|e| e.to_string())?;
-        fs::write(key_path, &key_pem).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "windows")]
+        let key_bytes = protect_private_key(key_pem.as_bytes())?;
+        #[cfg(not(target_os = "windows"))]
+        let key_bytes = key_pem.as_bytes().to_vec();
+        fs::write(key_path, key_bytes).map_err(|e| e.to_string())?;
 
         Ok(CaMaterial {
             cert_pem,
@@ -114,7 +150,20 @@ impl CertificateAuthority {
 
     fn load_from_disk(cert_path: &Path, key_path: &Path) -> Result<CaMaterial, String> {
         let cert_pem = fs::read_to_string(cert_path).map_err(|e| e.to_string())?;
-        let key_pem = fs::read_to_string(key_path).map_err(|e| e.to_string())?;
+        let key_bytes = fs::read(key_path).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "windows")]
+        let key_pem = match String::from_utf8(unprotect_private_key(&key_bytes).unwrap_or_default()) {
+            Ok(value) if !value.is_empty() => value,
+            _ => {
+                // Migrate an existing pre-DPAPI installation on first use.
+                let legacy = String::from_utf8(key_bytes).map_err(|_| "CA 私钥格式无效".to_string())?;
+                let protected = protect_private_key(legacy.as_bytes())?;
+                fs::write(key_path, protected).map_err(|e| e.to_string())?;
+                legacy
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let key_pem = String::from_utf8(key_bytes).map_err(|_| "CA 私钥格式无效".to_string())?;
         let issuer_key = KeyPair::from_pem(&key_pem).map_err(|e| format!("Key parse err: {e}"))?;
         let mut params =
             CertificateParams::from_ca_cert_pem(&cert_pem).map_err(|e| format!("CA parse err: {e}"))?;

@@ -1,175 +1,133 @@
 # AdGod
 
-参考 **AdGuard for Windows v8.0** 界面与功能设计的系统级广告拦截与隐私防护套件，包含 **Windows 桌面客户端**（Tauri v2 + Rust + React 19 / TypeScript）以及配套的 **Chrome / Edge / Firefox Manifest V3 浏览器扩展**。
+**Windows 桌面广告拦截与隐私防护工具**，由 Rust、Tauri 和 React 构建，并提供 Chrome、Edge、Firefox 浏览器扩展。
 
----
+> 个人项目，仍在开发中。系统代理、系统 DNS 和 HTTPS 解密会影响整台设备或浏览器的网络行为。请先阅读下方的安全说明，再启用相关功能。
 
-## 核心特性
+## 下载
 
-### 1. 系统级广告拦截与主动 DOM 防护
-- 基于 `adblock-rust` 多线程无锁热重载引擎，兼容 AdGuard / EasyList 过滤语法、用户自定义规则、可视化建规向导与白名单（支持反向白名单模式）。
-- 内置离线基础规则集，并支持订阅第三方过滤列表（启动秒开、后台异步编译规则）。
-- **主动 DOM 防护（`AdGod DOM Shield` / `cosmetic.ts`）**：通过 `MutationObserver` + 内联 `!important` 覆盖（兼容 `HTMLElement` 与 `SVGElement`），有效拦截对抗普通 CSS 规则的动态弹窗、`html > iframe` 全屏插屏、高层级悬浮广告、警示装饰框与 SVG 流光边框（如 Monetag / PropellerAds 与 `pan.huang1111.cn` 定制广告）。
+Windows x64 安装包可从 [GitHub Releases](https://github.com/lhflowersbloom/AdGod/releases) 获取：
 
-### 2. 跟踪保护（隐身模式）
-- 拦截统计与追踪器脚本，自动剥离 URL 追踪参数（`utm_*`、`fbclid`、`gclid`、`spm`、`vd_source` 等）。
-- 隐藏搜索查询来源、发送 `DNT` / `Sec-GPC` 隐私头、精简第三方 `Referer`、移除 `X-Client-Data`、可选伪装 `User-Agent`。
-- 自动清理/缩短第三方 Cookie 有效期，并注入 WebRTC IP 泄漏防护脚本。
+- **NSIS 安装程序**：`AdGod_<版本>_x64-setup.exe`
+- **MSI 安装程序**：`AdGod_<版本>_x64_en-US.msi`
 
-### 3. 加密 DNS 保护
-- 内置本地 DNS 代理（默认 `127.0.0.1:5353`，无需管理员权限），支持 **DoH**、**DoT**、**UDP** 上游（默认阿里公共 DoH，内置 AdGuard、DNSPod、Cloudflare、Quad9、Google 等预设及自定义服务器）。
-- 支持 `0.0.0.0 / ::` 与 `NXDOMAIN` 拦截模式、后缀树规则匹配、TTL 缓存及延迟测速，并可选接管系统网卡 DNS（Port 53）。
+配套浏览器扩展会随 Windows 安装包一起打包。也可以在 [扩展目录](extension/README.md) 查看独立构建和加载方法。
 
-### 4. 浏览安全
-- 内置本地威胁库并支持远程更新，拦截钓鱼、恶意软件与挖矿域名。
-- 拦截时展示警告页面并支持 15 分钟临时放行（可随时撤销）。
+## 功能
 
-### 5. 安全 HTTPS 过滤（消除“连接不安全”提示）
-- 动态签发基于 **SNI + CONNECT IP 双 SAN** 的叶子证书（根证书为 `AdGod Personal Root CA`，安装于 `CurrentUser\ROOT`）。
-- **默认仅对主流浏览器解密 HTTPS**：微信、Steam、Discord、Git、VS Code、Python 等桌面应用默认安全透传，保留域名级拦截且不弹证书警告。
-- 内置银行、支付、登录、OS 更新、OCSP/CRL 等 50+ 排除域名，强制排除局域网/回环地址。
-- TLS 握手失败自动学习并持久化写入 `%APPDATA%\AdGod\pinned_bypass.json`，同一应用连续失败 2 次自动切换透传。
-- 支持一键写入当前用户策略 `ImportEnterpriseRoots` 让 Firefox 自动信任 Windows 根证书（免管理员权限）。
+- **广告与跟踪拦截**：基于 Rust `adblock` 引擎，支持内置规则、订阅列表、自定义规则和站点白名单。
+- **网页元素过滤**：CSS 隐藏规则、动态 DOM 防护和元素选择器。
+- **隐私保护**：追踪参数清理、请求头调整、第三方 Cookie 处理和 WebRTC 防护。
+- **DNS 过滤**：本地 DNS 服务，支持 DoH、DoT、UDP 上游、缓存及 DNS 规则。可选接管 Windows 网卡 DNS。
+- **浏览安全**：本地威胁域名库、远程更新和临时放行。
+- **本地代理与 HTTPS 过滤**：支持域名级过滤、可选 HTTPS 解密，以及与本机代理软件串联。
+- **应用与日志**：按应用配置流量处理，查看实时过滤日志和 SQLite 统计。
+- **浏览器扩展**：可独立运行，也可与桌面端同步规则和白名单。
 
-### 6. 代理软件防冲突（自动串联）
-- 专注广告拦截与隐私防护，不内置翻墙节点/订阅或代理内核；与 **Clash / FlClash / v2rayN / Shadowrocket** 等代理软件零冲突共存。
-- 启动及后台每 5 秒只读感知本机运行中的上游代理（覆盖原 Windows 系统代理与常见端口 `7890 / 7897 / 7891 / 10809 / 10808 / 1080 / 1087 / 2080 / 1081`），并校验端口存活状态，开启保护时自动链式转发。
-- 支持手动指定上游代理并测试连通性、自带自回环防护、局域网/私有地址绕过、上游退出时自动回退直连，以及规则更新与海外 DoH 同步走上游代理。
-- `*.chatgpt.com`、`*.openai.com`、`*.claude.ai` 等流式/强 TLS 校验站点自动绕过 MITM 整包缓冲（仍经上游代理转发并保留 DNS 拦截）。
+## 浏览器扩展联动
 
-### 7. 应用管理、实时过滤日志、统计与用户脚本
-- 基于 Windows IPHelper 自动识别联网进程，可按应用独立配置流量过滤与 HTTPS 解密。
-- 实时 HTTP/HTTPS/SOCKS5/DNS 过滤日志，支持溯源命中规则与一键屏蔽/放行。
-- SQLite 持久化统计（24h / 7d / 30d / 全部），按趋势、公司、应用与域名汇总。
-- 内置 `.user.js` 扩展脚本管理器（支持在线安装、本地导入与代码编辑）。
-- 完整支持浅色 / 深色 / 跟随系统主题、简体中文 / English 界面与系统托盘控制。
+桌面端和扩展通过浏览器 **Native Messaging** 与 Windows **Named Pipe** 通信。扩展不会直接向网页开放桌面端控制接口；桌面端启动后会为当前 Windows 用户注册 Native Messaging Host。
 
-### 8. 配套浏览器扩展与客户端一体联动（Chrome / Edge / Firefox MV3）
-- **双模无缝切换（一体联动 ↔ 独立运行）**：
-  - **自动联动模式（默认）**：桌面端内置仅绑定本机的 **Desktop Bridge API**（默认 `127.0.0.1:18081`，严格校验扩展 `Origin` 与 `X-AdGod-Client`，拒绝普通网页访问）。检测到桌面端开启保护后，扩展会自动暂停重复的 DNR 网络规则（避免双重统计），保留元素选择器与主动 DOM 防护；在浏览器弹窗中即可直接开关桌面端全局保护、控制站点白名单、以及一键打开桌面端过滤日志。
-  - **独立运行模式**：桌面端未安装、已退出、保护已暂停，或手动切到「仅独立运行」时，扩展自动恢复 5 大静态 DNR 规则集与动态规则，**100% 独立使用**。
-- **规则与白名单双向同步**：连接桌面端时自动合并同步用户规则与白名单（也支持弹窗/设置页手动「双向同步」）；通过元素选择器或右键菜单新增的规则会同时持久化到扩展本地并热推送至桌面端引擎。
-- **统一安装包内置**：Windows NSIS 安装包已内置 Chrome/Edge 解压目录（`$INSTDIR\extensions\chrome\`）与 Firefox 扩展包（`$INSTDIR\extensions\adgod-firefox.xpi`）；桌面端 **保护 → 在浏览器中控制 AdGod** 弹窗实时展示联动服务状态、已连接的浏览器列表及真实路径，并提供一键打开目录 / 定位 `.xpi` / 复制路径。
-- 静态 DNR 规则集编译自桌面端同一份 `starter_filters.txt`（支持 `$script`、`$xmlhttprequest`、`$third-party`、`domain=...` 选项）。
-- **增强元素选择器**：Shadow DOM 全屏捕获层（防止 `iframe` 吞没鼠标事件）、Open Shadow DOM 穿透、`pointer-events: none` 与 SVG 图层几何命中检测，支持**滚轮、`↑`/`↓` 键及「上一层 / 下一层」按钮**穿透切换重叠元素，并提供可编辑选择器与第三方 `iframe` 来源域名一键屏蔽。
-- 更多扩展细节请见 [extension/README.md](extension/README.md)。
+- Chrome / Edge 扩展使用固定扩展 ID，并由 Host 清单限制允许的 Origin。
+- Firefox 使用 `adgod-adblocker@adgod.app` 扩展 ID。
+- 桌面端不可用时，扩展仍可独立使用自身的 MV3 规则集。
 
----
+Native Messaging 限制了网页和普通 localhost HTTP 请求的访问面。它不是同一 Windows 用户下恶意进程的安全沙箱；有能力操控当前用户进程或管道的本地程序仍可能处于同一信任边界。
 
-## 目录结构
+## 安全与权限说明
 
-```text
-.
-├── src/                        # 桌面端 React 19 + TypeScript 前端界面
-│   ├── components/             # 侧边栏、标题栏、开关、Toast 等公共组件
-│   ├── hooks/                  # useAdGod IPC 状态管理、useTheme
-│   ├── i18n/                   # 简体中文 / English 词典
-│   ├── pages/                  # 主页、保护、统计、应用管理、过滤日志、广告拦截、DNS、设置等
-│   ├── styles/                 # AdGuard v8.0 风格设计令牌与组件样式
-│   └── types/                  # TypeScript IPC 类型定义
-├── src-tauri/                  # Tauri v2 + Rust 后端
-│   ├── assets/                 # 内置广告规则、DNS 规则、威胁库与示例用户脚本
-│   └── src/
-│       ├── config/             # 配置模型与持久化存储
-│       ├── dns/                # DoH / DoT / UDP DNS 代理、缓存与过滤
-│       ├── engine/             # adblock-rust、浏览安全、隐身模式、HTML 注入与 DOM Shield
-│       ├── proxy/              # MITM/SOCKS5 代理、CA 签发、上游代理自动串联防冲突
-│       ├── system/             # Windows 系统代理、根证书、网卡 DNS 与窗口材质集成
-│       └── telemetry/          # 实时日志总线与 SQLite 统计
-└── extension/                  # Chrome / Edge / Firefox Manifest V3 浏览器扩展
-    ├── scripts/                # 规则集生成、双端构建、Firefox XPI 打包与校验脚本
-    └── src/                    # background、content（cosmetic + 增强选择器）、popup、options 等
+- **HTTPS 解密是可选功能**。启用后，AdGod 会使用本地根 CA 为连接签发证书。只有在理解并接受这一点时才安装根证书；不要把该 CA 证书或私钥分享给他人。
+- Windows 上 CA 私钥使用 **DPAPI** 保护。旧版明文私钥会在首次读取时迁移。非 Windows 开发环境使用明文回退。
+- 手动上游代理目前拒绝带用户名或密码的地址，避免把凭据明文写入配置。请在代理软件中提供本机无认证入口。
+- 远程规则与用户脚本下载要求 HTTPS，并拒绝本机/内网目标和自动重定向；下载内容限制为 16 MB。
+- 接管系统 DNS 需要管理员权限。AdGod 会保存活动网卡的 DNS 状态，关闭接管时尝试恢复原设置；若没有快照，会拒绝直接重置为 DHCP。
+- Windows 系统代理恢复时会检查当前值。若用户在 AdGod 运行期间自行更改代理，AdGod 会保留新值。
+- 用户脚本会在匹配网页中执行，等同于把脚本作者加入该网页的信任范围。只安装你信任的脚本。
+
+## 系统要求
+
+- Windows 10 / 11 x64
+- WebView2 Runtime
+- 开发构建：Node.js 18+（建议 Node.js 20 LTS）、npm、Rust stable
+- Rust/Tauri Windows 构建：Visual Studio Build Tools 2022，勾选 **Desktop development with C++** 和 Windows SDK
+- Firefox XPI 打包脚本需要 Python 3
+
+## 从源码运行
+
+```powershell
+git clone https://github.com/lhflowersbloom/AdGod.git
+cd AdGod
+npm install
+
+# 构建 Chrome/Edge 与 Firefox 扩展，以及 Firefox XPI
+npm run ext:build:all
+
+# 启动桌面端开发模式
+npm run tauri dev
 ```
 
----
+桌面端会在启动时注册 Native Messaging Host。浏览器首次发现新注册项时，可能需要完全退出并重启浏览器。
 
-## 环境要求
+## 构建安装包
 
-- **操作系统**：Windows 10 / 11（桌面端依赖 WinINet、CryptoAPI、IPHelper 与 WebView2）
-- **Node.js**：18+（建议 20 LTS）与 npm
-- **Rust**：Stable 工具链与 Cargo
-- **Python 3**（可选）：用于打包 Firefox `.xpi` 归档（`extension/scripts/pack_xpi.py`）
-
----
-
-## 快速开始
-
-### 安装依赖
+先生成扩展产物，再构建 Tauri 安装包：
 
 ```powershell
 npm install
-```
-
-### 桌面端开发与构建
-
-```powershell
-# 仅构建桌面端前端 (tsc && vite build)
-npm run build
-
-# 启动 Tauri 开发模式
-npm run tauri dev
-
-# 构建 Release 安装包
+npm run ext:build:all
+$env:CARGO_INCREMENTAL = "0"
 npm run tauri build
 ```
 
-> **提示**：如遇 `rustc 1.100.0` 增量编译 ICE，请先设置 `$env:CARGO_INCREMENTAL = "0"` 再执行 Cargo 相关命令。
+产物位于：
 
-### 浏览器扩展构建
-
-```powershell
-npm run ext:build           # 构建 Chrome / Edge 扩展 -> extension/dist
-npm run ext:build:firefox   # 构建 Firefox 扩展 -> extension/dist-firefox 与 extension/adgod-firefox.xpi
-npm run ext:build:all       # 同时构建双端扩展
+```text
+src-tauri/target/release/bundle/msi/
+src-tauri/target/release/bundle/nsis/
 ```
 
-#### 加载到 Chrome / Edge
-1. 打开 `chrome://extensions` 或 `edge://extensions`。
-2. 开启 **开发者模式**。
-3. 点击 **加载已解压的扩展程序**，选择 `extension/dist` 目录。
-4. *(可选，用于用户脚本)* 在 Chrome 138+ 中打开扩展 **详情**，开启 **允许用户脚本**。
-
-#### 加载到 Firefox
-1. 标准版 Firefox：打开 `about:debugging#/runtime/this-firefox` → **临时载入附加组件** → 选择 `extension/dist-firefox/manifest.json`，并按提示授予站点访问权限。
-2. Developer Edition / Nightly（设置 `xpinstall.signatures.required = false`）：直接将 `extension/adgod-firefox.xpi` 拖入 Firefox 安装。
-3. *(可选)* 在 `about:config` 中将 `extensions.dnr.feedback` 设为 `true`，可在过滤日志中查看精确匹配的 DNR 规则 ID。
-
----
-
-## 测试与校验
+## 测试与检查
 
 ```powershell
-# 运行 Rust 单元与集成测试
 $env:CARGO_INCREMENTAL = "0"
+cargo check --manifest-path src-tauri/Cargo.toml
+cargo check --manifest-path src-tauri/Cargo.toml --release
 cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
 
-# 检查 Release 配置编译
-$env:CARGO_INCREMENTAL = "0"
-cargo check --manifest-path src-tauri/Cargo.toml --release
-
-# 校验 Chrome / Edge 与 Firefox 扩展产物及规则集
+npm run build
 npm run ext:test
 npm run ext:test:firefox
 ```
 
----
+Rust 测试中有一个联网冒烟测试默认忽略；其余测试按仓库当前测试集执行。
 
-## 数据目录与代理安全恢复
+## 数据目录
 
-- **配置与数据目录**：`%APPDATA%\AdGod\`
-  - `settings.json`：主配置文件
-  - `certs\adgod-ca.crt` / `adgod-ca.key`：个人根 CA 证书与私钥
-  - `pinned_bypass.json`：自动学习的证书锁定透传域名列表
-  - `filters\`：下载的第三方过滤规则缓存
-  - `stats.db`：SQLite 统计数据库
-  - `proxy_backup.json`：启用系统代理前保存的原 Windows 代理快照（退出或崩溃恢复后自动还原并清理）
-  - `bin\mihomo.exe`：可选的托管 Mihomo 内核默认搜索路径
-- **异常恢复**：若强杀进程或断电导致 Windows 系统代理未还原，重新启动 AdGod 会自动检测 `proxy_backup.json` 并恢复；也可在 **设置 → 支持与关于** 中点击 **「紧急重置系统代理」** 一键恢复直连。
+当前 Windows `directories` 解析的数据目录为：
 
----
+```text
+%APPDATA%\AdGod\AdGod\data\
+```
 
-## 技术栈
+常见文件包括：
 
-- **桌面框架**：Tauri v2、React 19、TypeScript 5.7、Vite 6、Lucide Icons
-- **后端网络与过滤**：Rust、`tokio`、`hyper`、`reqwest`、`rustls`、`rcgen`、`adblock` 0.13、`hickory-proto`、`rusqlite`、`dashmap`、`arc-swap`
-- **浏览器扩展**：Manifest V3、`declarativeNetRequest`、Shadow DOM、Vite、`esbuild`
+- `settings.json`：应用设置
+- `certs\adgod-ca.crt`、`certs\adgod-ca.key`：根 CA 文件（Windows 私钥为 DPAPI 密文）
+- `filters\`：下载的过滤规则
+- `stats.db`：统计数据库
+- `proxy_backup.json`：系统代理恢复快照
+- `dns_backup.json`：网卡 DNS 恢复快照
+- `native-messaging-host-*.json`：浏览器 Native Messaging Host 清单
+
+## 项目结构
+
+```text
+src/                 React 桌面端界面
+src-tauri/src/       Rust 后端、过滤引擎、代理、DNS、系统集成与 Native Messaging
+extension/src/       Chrome、Edge、Firefox MV3 扩展源码
+extension/scripts/   扩展构建、规则集生成、XPI 打包和验证脚本
+```
+
+## 项目状态
+
+项目正在迭代中。欢迎通过 [Issues](https://github.com/lhflowersbloom/AdGod/issues) 报告问题或提出建议。使用前请自行评估网络过滤、证书安装及用户脚本执行带来的影响。

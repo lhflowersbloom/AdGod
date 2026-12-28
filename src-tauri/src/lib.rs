@@ -1,4 +1,5 @@
 pub mod bridge;
+pub mod native_bridge;
 pub mod commands;
 pub mod config;
 pub mod dns;
@@ -48,6 +49,12 @@ pub fn show_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|arg| arg == "--native-messaging-host")
+        || native_bridge::is_native_host_invocation()
+    {
+        native_bridge::run_native_host();
+        return;
+    }
     // Install rustls ring crypto provider before any TLS operation
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -86,6 +93,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(move |app| {
+            native_bridge::register_native_host(&state_for_setup.data_dir);
             // 1. Setup Windows 11 Mica & DWM rounded corners
             if let Some(win) = app.get_webview_window("main") {
                 let settings = state_for_setup.snapshot_settings();
@@ -215,6 +223,15 @@ pub fn run() {
                     .await
                 {
                     tracing::warn!("Startup desktop bridge bind failed: {err}");
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let pipe_state = startup_state.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(err) = crate::native_bridge::start_pipe_server(pipe_state).await {
+                            tracing::warn!("Native messaging pipe stopped: {err}");
+                        }
+                    });
                 }
                 if cfg.dns.enabled {
                     startup_state.dns.start_listener(cfg.dns.listen_port).await;

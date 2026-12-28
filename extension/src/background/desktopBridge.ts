@@ -58,7 +58,7 @@ async function fetchBridgeJson<T>(
   init: RequestInit = {},
   timeoutMs = 1200
 ): Promise<T | null> {
-  const safePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 18081;
+  void port;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -68,16 +68,37 @@ async function fetchBridgeJson<T>(
     const headers: Record<string, string> = {
       "X-AdGod-Client": `${browser}:${version}:${clientId}`,
       "X-AdGod-Mode": mode,
-      ...(init.body ? { "Content-Type": "application/json" } : {}),
     };
-    const resp = await fetch(`http://127.0.0.1:${safePort}${path}`, {
-      ...init,
-      headers,
-      cache: "no-store",
-      signal: controller.signal,
+    const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const runtime = chrome.runtime as typeof chrome.runtime & {
+        sendNativeMessage?: (
+          hostName: string,
+          message: unknown,
+          callback: (response: { status?: number; body?: string; error?: string }) => void
+        ) => void;
+        lastError?: { message?: string };
+      };
+      if (!runtime.sendNativeMessage) {
+        reject(new Error("Native Messaging 不可用"));
+        return;
+      }
+      runtime.sendNativeMessage(
+        "com.adgod.bridge",
+        {
+          method: init.method ?? "GET",
+          path,
+          headers,
+          body: typeof init.body === "string" ? init.body : "",
+        },
+        (result) => {
+          const error = runtime.lastError?.message ?? result?.error;
+          if (error) reject(new Error(error));
+          else resolve({ status: result?.status ?? 502, body: result?.body ?? "{}" });
+        }
+      );
     });
-    if (!resp.ok) return null;
-    return (await resp.json()) as T;
+    if (response.status < 200 || response.status >= 300) return null;
+    return JSON.parse(response.body) as T;
   } catch {
     return null;
   } finally {

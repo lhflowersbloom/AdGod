@@ -486,7 +486,7 @@ pub fn get_dns_status(state: State<'_, AppState>) -> DnsStatusSnapshot {
 pub async fn apply_system_dns_port53(
     state: State<'_, AppState>,
 ) -> Result<DashboardSnapshot, String> {
-    win_dns::set_system_dns_localhost()?;
+    win_dns::set_system_dns_localhost(&state.data_dir)?;
     let mut cfg = state.snapshot_settings();
     cfg.dns.listen_port = 53;
     cfg.dns.system_dns_port53 = true;
@@ -497,7 +497,7 @@ pub async fn apply_system_dns_port53(
 
 #[tauri::command]
 pub async fn restore_system_dns(state: State<'_, AppState>) -> Result<DashboardSnapshot, String> {
-    win_dns::restore_system_dns_dhcp()?;
+    win_dns::restore_system_dns_dhcp(&state.data_dir)?;
     let mut cfg = state.snapshot_settings();
     cfg.dns.listen_port = 5353;
     cfg.dns.system_dns_port53 = false;
@@ -764,6 +764,9 @@ pub fn update_outbound_proxy(
     let trimmed = outbound_proxy.manual_proxy.trim().to_string();
     if !trimmed.is_empty() {
         let target = OutboundTarget::parse_uri(&trimmed)?;
+        if target.username.is_some() || target.password.is_some() {
+            return Err("为避免将代理凭据明文保存到 settings.json，当前版本暂不支持带用户名/密码的手动代理。请使用本机无认证代理，或先在代理软件中配置认证。".into());
+        }
         if target.is_self_loop(&cfg.network.proxy_host, cfg.network.proxy_port) {
             return Err("不能将 AdGod 自身监听端口设为上游代理（会造成回环）".into());
         }
