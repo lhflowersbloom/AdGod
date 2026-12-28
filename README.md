@@ -1,56 +1,84 @@
 # AdGod
 
-**Windows 桌面广告拦截与隐私防护工具**，由 Rust、Tauri 和 React 构建，并提供 Chrome、Edge、Firefox 浏览器扩展。
+AdGod 是一个面向 Windows 的桌面广告拦截与隐私防护工具，使用 Rust、Tauri 和 React 构建，并提供 Chrome、Edge 与 Firefox 浏览器扩展。
 
-> 个人项目，仍在开发中。系统代理、系统 DNS 和 HTTPS 解密会影响整台设备或浏览器的网络行为。请先阅读下方的安全说明，再启用相关功能。
+项目仍在持续开发。系统代理、DNS 接管、HTTPS 解密和浏览器证书设置都会改变设备或浏览器的网络行为，使用前请确认自己理解这些影响。
 
-## 下载
+## 主要功能
 
-Windows x64 安装包可从 [GitHub Releases](https://github.com/lhflowersbloom/AdGod/releases) 获取：
+- 广告、跟踪器和恶意域名拦截
+- CSS 元素隐藏、元素选择器和网页脚本
+- URL 追踪参数清理与基础隐私防护
+- 本地 DNS 过滤，支持 UDP、DoH、DoT 和 DNS 规则
+- 本地 HTTP/HTTPS 代理，可选 HTTPS 解密
+- 自定义规则、过滤订阅和网站白名单
+- 按应用查看网络请求、过滤日志和统计数据
+- Chrome、Edge、Firefox MV3 浏览器扩展
+- 桌面端与浏览器扩展之间的 Native Messaging 联动
 
-- **NSIS 安装程序**：`AdGod_<版本>_x64-setup.exe`
-- **MSI 安装程序**：`AdGod_<版本>_x64_en-US.msi`
+## 安装与首次使用
 
-配套浏览器扩展会随 Windows 安装包一起打包。也可以在 [扩展目录](extension/README.md) 查看独立构建和加载方法。
+从 [GitHub Releases](https://github.com/lhflowersbloom/AdGod/releases) 下载 Windows 安装包。安装后启动 AdGod，再根据需要开启以下功能：
 
-## 功能
+1. **广告过滤**：先确认规则集和保护开关状态。
+2. **HTTPS 过滤**：只有在接受本地 HTTPS 解密和根证书风险后，才安装 AdGod 根 CA。
+3. **系统代理**：开启后，Windows 网络流量会经过 AdGod 的本地代理。
+4. **系统 DNS**：开启 DNS 接管可能需要管理员权限；关闭时 AdGod 会尝试恢复之前保存的 DNS 设置。
+5. **浏览器扩展**：安装随桌面端提供的扩展，并按浏览器提示授予网站访问权限。
 
-- **广告与跟踪拦截**：基于 Rust `adblock` 引擎，支持内置规则、订阅列表、自定义规则和站点白名单。
-- **网页元素过滤**：CSS 隐藏规则、动态 DOM 防护和元素选择器。
-- **隐私保护**：追踪参数清理、请求头调整、第三方 Cookie 处理和 WebRTC 防护。
-- **DNS 过滤**：本地 DNS 服务，支持 DoH、DoT、UDP 上游、缓存及 DNS 规则。可选接管 Windows 网卡 DNS。
-- **浏览安全**：本地威胁域名库、远程更新和临时放行。
-- **本地代理与 HTTPS 过滤**：支持域名级过滤、可选 HTTPS 解密，以及与本机代理软件串联。
-- **应用与日志**：按应用配置流量处理，查看实时过滤日志和 SQLite 统计。
-- **浏览器扩展**：可独立运行，也可与桌面端同步规则和白名单。
+关闭 AdGod 的保护功能后，已经安装的根证书不会自动删除。需要时请在设置中单独卸载 AdGod 根 CA。
 
-## 浏览器扩展联动
+## Firefox 自动信任 Windows 根证书
 
-桌面端和扩展通过浏览器 **Native Messaging** 与 Windows **Named Pipe** 通信。扩展不会直接向网页开放桌面端控制接口；桌面端启动后会为当前 Windows 用户注册 Native Messaging Host。
+设置中的“让 Firefox 自动信任 Windows 根证书”用于启用 Firefox 的 `ImportEnterpriseRoots` 行为，让 Firefox 读取当前 Windows 用户的根证书存储。
 
-- Chrome / Edge 扩展使用固定扩展 ID，并由 Host 清单限制允许的 Origin。
-- Firefox 使用 `adgod-adblocker@adgod.app` 扩展 ID。
-- 桌面端不可用时，扩展仍可独立使用自身的 MV3 规则集。
+AdGod 会按以下顺序处理：
 
-Native Messaging 限制了网页和普通 localhost HTTP 请求的访问面。它不是同一 Windows 用户下恶意进程的安全沙箱；有能力操控当前用户进程或管道的本地程序仍可能处于同一信任边界。
+1. 首先写入当前用户的 Firefox 企业策略：
 
-## 安全与权限说明
+   ```text
+   HKCU\Software\Policies\Mozilla\Firefox\Certificates
+   ImportEnterpriseRoots = 1
+   ```
 
-- **HTTPS 解密是可选功能**。启用后，AdGod 会使用本地根 CA 为连接签发证书。只有在理解并接受这一点时才安装根证书；不要把该 CA 证书或私钥分享给他人。
-- Windows 上 CA 私钥使用 **DPAPI** 保护。旧版明文私钥会在首次读取时迁移。非 Windows 开发环境使用明文回退。
-- 手动上游代理目前拒绝带用户名或密码的地址，避免把凭据明文写入配置。请在代理软件中提供本机无认证入口。
-- 远程规则与用户脚本下载要求 HTTPS，并拒绝本机/内网目标和自动重定向；下载内容限制为 16 MB。
-- 接管系统 DNS 需要管理员权限。AdGod 会保存活动网卡的 DNS 状态，关闭接管时尝试恢复原设置；若没有快照，会拒绝直接重置为 DHCP。
-- Windows 系统代理恢复时会检查当前值。若用户在 AdGod 运行期间自行更改代理，AdGod 会保留新值。
-- 用户脚本会在匹配网页中执行，等同于把脚本作者加入该网页的信任范围。只安装你信任的脚本。
+2. 如果安装 MSI 后注册表键因权限或策略限制返回 `os error 5（拒绝访问）`，AdGod 会自动回退到当前用户 Firefox 配置目录中的 `user.js`，写入：
+
+   ```js
+   user_pref("security.enterprise_roots.enabled", true);
+   ```
+
+3. 关闭该设置时，AdGod 会删除自己写入的配置内容。
+
+不需要另外运行 `.bat`、`.ps1` 或 `.js` 配套脚本。`user.js` 是 AdGod 在运行时自动维护的 Firefox 配置文件。启用或关闭后，请完全退出并重新启动 Firefox。
+
+如果 Firefox 使用了企业管理策略、配置文件目录不可写，或者 Firefox 配置目录尚未创建，自动设置仍可能无法生效。此时可以在 Firefox 的 `about:config` 中检查 `security.enterprise_roots.enabled`，或手动导入 AdGod 导出的 `.crt` 文件。
+
+## 权限、安全与隐私
+
+- HTTPS 解密会使 AdGod 能够读取经过代理的 HTTPS 请求内容。只在信任本程序和本机运行环境时启用。
+- AdGod 根 CA 的私钥属于高敏感凭据，禁止分享给他人。Windows 上私钥使用 DPAPI 保护。
+- 用户脚本会在匹配的网页中执行。只添加来自可信来源的脚本。
+- 远程过滤规则和用户脚本只允许通过 HTTPS 下载，并限制下载内容大小。
+- 系统 DNS 接管需要管理员权限。没有可用的恢复快照时，AdGod 不会直接把网卡重置为 DHCP。
+- 系统代理恢复前会检查当前代理值。用户自行修改代理后，AdGod 会保留该修改，避免覆盖用户的新设置。
+- 浏览器扩展和桌面端通过 Native Messaging 与本地通信。该机制不能防止同一 Windows 用户下的恶意进程访问用户级资源。
+- 规则订阅、威胁库、代理上游和用户脚本可能影响网络可用性，请保留必要的白名单和恢复方式。
 
 ## 系统要求
 
-- Windows 10 / 11 x64
-- WebView2 Runtime
-- 开发构建：Node.js 18+（建议 Node.js 20 LTS）、npm、Rust stable
-- Rust/Tauri Windows 构建：Visual Studio Build Tools 2022，勾选 **Desktop development with C++** 和 Windows SDK
-- Firefox XPI 打包脚本需要 Python 3
+运行已发布的 Windows 版本通常需要：
+
+- Windows 10 或 Windows 11 x64
+- Microsoft Edge WebView2 Runtime
+- 使用系统 DNS 接管时的管理员权限
+
+从源码构建还需要：
+
+- Node.js 18 或更高版本，建议使用 Node.js 20 LTS
+- npm
+- Rust stable
+- Visual Studio Build Tools 2022，包含 **Desktop development with C++** 和 Windows SDK
+- Python 3（仅用于 Firefox XPI 打包脚本）
 
 ## 从源码运行
 
@@ -59,18 +87,16 @@ git clone https://github.com/lhflowersbloom/AdGod.git
 cd AdGod
 npm install
 
-# 构建 Chrome/Edge 与 Firefox 扩展，以及 Firefox XPI
+# 构建 Chrome/Edge 与 Firefox 扩展
 npm run ext:build:all
 
 # 启动桌面端开发模式
 npm run tauri dev
 ```
 
-桌面端会在启动时注册 Native Messaging Host。浏览器首次发现新注册项时，可能需要完全退出并重启浏览器。
+桌面端启动时会为当前 Windows 用户注册浏览器 Native Messaging Host。浏览器首次发现注册项后，可能需要完全退出并重新启动。
 
 ## 构建安装包
-
-先生成扩展产物，再构建 Tauri 安装包：
 
 ```powershell
 npm install
@@ -79,17 +105,16 @@ $env:CARGO_INCREMENTAL = "0"
 npm run tauri build
 ```
 
-产物位于：
+安装包输出目录：
 
 ```text
 src-tauri/target/release/bundle/msi/
 src-tauri/target/release/bundle/nsis/
 ```
 
-## 测试与检查
+## 检查与测试
 
 ```powershell
-$env:CARGO_INCREMENTAL = "0"
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo check --manifest-path src-tauri/Cargo.toml --release
 cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
@@ -99,35 +124,51 @@ npm run ext:test
 npm run ext:test:firefox
 ```
 
-Rust 测试中有一个联网冒烟测试默认忽略；其余测试按仓库当前测试集执行。
-
 ## 数据目录
 
-当前 Windows `directories` 解析的数据目录为：
+Windows 当前用户的数据目录为：
 
 ```text
 %APPDATA%\AdGod\AdGod\data\
 ```
 
-常见文件包括：
+其中可能包含：
 
 - `settings.json`：应用设置
-- `certs\adgod-ca.crt`、`certs\adgod-ca.key`：根 CA 文件（Windows 私钥为 DPAPI 密文）
+- `certs\`：AdGod 根证书和私钥
 - `filters\`：下载的过滤规则
 - `stats.db`：统计数据库
 - `proxy_backup.json`：系统代理恢复快照
 - `dns_backup.json`：网卡 DNS 恢复快照
 - `native-messaging-host-*.json`：浏览器 Native Messaging Host 清单
 
+备份或删除这些文件前，请先退出 AdGod，并确认自己不再需要其中的证书、设置和恢复快照。
+
 ## 项目结构
 
 ```text
 src/                 React 桌面端界面
-src-tauri/src/       Rust 后端、过滤引擎、代理、DNS、系统集成与 Native Messaging
+src-tauri/src/       Rust 后端、过滤引擎、代理、DNS 和 Windows 集成
 extension/src/       Chrome、Edge、Firefox MV3 扩展源码
-extension/scripts/   扩展构建、规则集生成、XPI 打包和验证脚本
+extension/scripts/   扩展构建、规则生成、XPI 打包和验证脚本
 ```
 
-## 项目状态
+## 免责声明
 
-项目正在迭代中。欢迎通过 [Issues](https://github.com/lhflowersbloom/AdGod/issues) 报告问题或提出建议。使用前请自行评估网络过滤、证书安装及用户脚本执行带来的影响。
+AdGod 按现状提供，仅供学习、研究和个人使用。使用者应自行判断其是否适合自己的设备、网络环境和数据处理需求。
+
+使用 AdGod 可能导致网页内容变化、网络连接失败、证书提示变化、代理或 DNS 配置变化，以及第三方服务对请求行为的限制。因安装、配置、规则订阅、用户脚本、HTTPS 解密、证书管理、系统代理或 DNS 接管造成的数据丢失、隐私泄露、服务中断、账号限制、设备异常或其他损失，应由使用者自行承担责任。
+
+请勿在没有授权的设备、网络或账户上进行流量拦截、HTTPS 解密或证书安装。请遵守所在地区的法律法规、网络管理规定、软件许可协议和目标网站的使用条款。
+
+## 致谢
+
+- 感谢原作者及原始项目 [lhflowersbloom/AdGod](https://github.com/lhflowersbloom/AdGod) 提供项目基础、设计思路和已有实现。
+- 感谢 [OpenCode](https://opencode.ai/) 提供代码协作与工程辅助环境。
+- 感谢 GPT-6.3 Astra 协助本次代码重构、问题分析、文档整理和验证工作。
+
+第三方依赖和规则内容仍以各自项目的许可证、版权声明和使用条款为准。
+
+## 项目状态与反馈
+
+项目仍在迭代。使用前请保留必要的系统代理、DNS 和证书恢复手段，并通过 [Issues](https://github.com/lhflowersbloom/AdGod/issues) 反馈可复现的问题。
