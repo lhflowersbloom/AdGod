@@ -306,7 +306,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     try {
       const snap = await invoke<DashboardSnapshot>("apply_system_dns_port53");
       setDashboard(snap);
-      pushToast("系统网卡 DNS 已指向 127.0.0.1:53", "ok");
+      pushToast("系统 DNS 已指向 127.0.0.1 和 ::1（端口 53）", "ok");
     } catch (e) {
       pushToast(String(e), "err");
     }
@@ -316,7 +316,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     try {
       const snap = await invoke<DashboardSnapshot>("restore_system_dns");
       setDashboard(snap);
-      pushToast("系统网卡 DNS 已恢复 DHCP", "ok");
+      pushToast("已按备份恢复仍由 AdGod 管理的 DNS 设置", "ok");
     } catch (e) {
       pushToast(String(e), "err");
     }

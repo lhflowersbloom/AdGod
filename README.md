@@ -28,6 +28,15 @@ AdGod 是一个面向 Windows 的桌面广告拦截与隐私防护工具，使�
 
 关闭 AdGod 的保护功能后，已经安装的根证书不会自动删除。需要时请在设置中单独卸载 AdGod 根 CA。
 
+## Windows 卸载与数据清理
+
+卸载前，请先恢复系统 DNS 和代理，在设置中卸载已安装的 AdGod 根证书，再从托盘退出程序。普通卸载会移除当前用户下指向本次安装的 Chrome、Edge、Firefox Native Messaging 注册项，保留配置、规则、统计和缓存，便于重装。
+
+- **EXE（NSIS）**：在卸载向导中勾选删除应用数据；静默卸载时使用 `uninstall.exe /S /DELETEAPPDATA`。
+- **MSI**：使用 `msiexec /x "AdGod_1.0.0_x64_en-US.msi" DELETEAPPDATA=1`。请使用实际安装包的路径。MSI 按计算机安装，清理范围仅限执行卸载的用户。
+
+选择删除数据会清除 AdGod 配置、用户规则和脚本、统计数据库、本地 CA 文件及 WebView2 缓存。请提前备份需要保留的内容。若仍有未恢复的网络备份或本地 CA 仍受信任，清理会中止。正常更新不会触发这项清理。
+
 ## 浏览器根证书信任
 
 导入 AdGod 根证书后，Chrome 和 Edge 通常会直接使用 Windows 当前用户的根证书存储，打开浏览器即可使用 HTTPS 过滤。

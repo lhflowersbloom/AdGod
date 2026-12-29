@@ -257,15 +257,14 @@ export function DnsProtectionPage({
               {isElevated ? "Admin" : "Standard User"}
             </span>
             <div className="spacer" />
-            {dns.systemDnsPort53 ? (
-              <button type="button" className="btn btn-sm" onClick={onRestoreDns}>
-                {dict.dns.restoreDns}
-              </button>
-            ) : (
+            {!dns.systemDnsPort53 && (
               <button type="button" className="btn btn-sm" onClick={onBindPort53}>
                 {dict.dns.bindPort53}
               </button>
             )}
+            <button type="button" className="btn btn-sm" onClick={onRestoreDns}>
+              {dict.dns.restoreDns}
+            </button>
           </div>
         </div>
       </div>

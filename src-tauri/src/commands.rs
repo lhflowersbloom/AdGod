@@ -118,7 +118,9 @@ pub async fn toggle_protection_shared(
             .ensure_started(cfg.network.proxy_host.clone(), cfg.network.proxy_port)
             .await
         {
-            return Err(format!("代理端口启动失败，已阻止切换系统代理以免断网：{err}"));
+            return Err(format!(
+                "代理端口启动失败，已阻止切换系统代理以免断网：{err}"
+            ));
         }
     }
 
@@ -415,6 +417,11 @@ pub async fn update_dns_settings(
     dns: DnsSettings,
 ) -> Result<DashboardSnapshot, String> {
     let prev = state.snapshot_settings().dns;
+    if prev.system_dns_port53 != dns.system_dns_port53
+        || (prev.system_dns_port53 && (!dns.enabled || dns.listen_port != 53))
+    {
+        return Err("请先通过系统 DNS 接管或恢复按钮切换网卡设置。".into());
+    }
     let mut cfg = state.snapshot_settings();
     cfg.dns = dns;
     let saved = state.save_and_sync(cfg)?;
@@ -486,12 +493,30 @@ pub fn get_dns_status(state: State<'_, AppState>) -> DnsStatusSnapshot {
 pub async fn apply_system_dns_port53(
     state: State<'_, AppState>,
 ) -> Result<DashboardSnapshot, String> {
-    win_dns::set_system_dns_localhost(&state.data_dir)?;
     let mut cfg = state.snapshot_settings();
+    if !win_dns::is_elevated() {
+        return Err("接管系统 DNS 需要管理员权限。".into());
+    }
+    if state.data_dir.join("dns_backup.json").exists() {
+        return Err("请先恢复已有的系统 DNS 备份。".into());
+    }
+    state.dns.try_start_listener(53).await?;
+    if let Err(e) = win_dns::set_system_dns_localhost(&state.data_dir) {
+        if !state.data_dir.join("dns_backup.json").exists() {
+            state.dns.start_listener(cfg.dns.listen_port).await;
+        }
+        return Err(e);
+    }
+    let previous_port = cfg.dns.listen_port;
+    cfg.dns.enabled = true;
     cfg.dns.listen_port = 53;
     cfg.dns.system_dns_port53 = true;
-    let saved = state.save_and_sync(cfg)?;
-    state.dns.start_listener(saved.dns.listen_port).await;
+    if let Err(err) = state.save_and_sync(cfg) {
+        win_dns::restore_system_dns_dhcp(&state.data_dir)
+            .map_err(|e| format!("{err}；恢复 DNS 失败：{e}"))?;
+        state.dns.start_listener(previous_port).await;
+        return Err(err);
+    }
     Ok(get_dashboard_state(state))
 }
 
@@ -501,7 +526,10 @@ pub async fn restore_system_dns(state: State<'_, AppState>) -> Result<DashboardS
     let mut cfg = state.snapshot_settings();
     cfg.dns.listen_port = 5353;
     cfg.dns.system_dns_port53 = false;
-    let saved = state.save_and_sync(cfg)?;
+    let saved = match state.save_and_sync(cfg) {
+        Ok(saved) => saved,
+        Err(e) => return Err(format!("系统 DNS 已恢复，但配置保存失败：{e}")),
+    };
     state.dns.start_listener(saved.dns.listen_port).await;
     Ok(get_dashboard_state(state))
 }
@@ -795,10 +823,7 @@ pub async fn detect_local_proxy(state: State<'_, AppState>) -> Result<Option<Str
 }
 
 #[tauri::command]
-pub async fn test_upstream_proxy(
-    state: State<'_, AppState>,
-    uri: String,
-) -> Result<u64, String> {
+pub async fn test_upstream_proxy(state: State<'_, AppState>, uri: String) -> Result<u64, String> {
     let cfg = state.snapshot_settings();
     test_upstream_uri(&uri, &cfg.network.proxy_host, cfg.network.proxy_port).await
 }
@@ -829,7 +854,10 @@ pub fn open_local_path(path: String, select_file: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn export_diagnostics(state: State<'_, AppState>, target_path: String) -> Result<String, String> {
+pub fn export_diagnostics(
+    state: State<'_, AppState>,
+    target_path: String,
+) -> Result<String, String> {
     let snapshot = serde_json::json!({
         "generatedAt": Utc::now().to_rfc3339(),
         "version": env!("CARGO_PKG_VERSION"),

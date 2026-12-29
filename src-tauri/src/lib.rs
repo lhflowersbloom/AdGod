@@ -1,9 +1,9 @@
 pub mod bridge;
-pub mod native_bridge;
 pub mod commands;
 pub mod config;
 pub mod dns;
 pub mod engine;
+pub mod native_bridge;
 pub mod proxy;
 pub mod state;
 pub mod system;
@@ -49,6 +49,15 @@ pub fn show_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--uninstall-cleanup")) {
+        let purge = std::env::args_os().nth(2).is_some_and(|arg| arg == "--purge");
+        if let Err(err) = system::uninstall::cleanup(purge) {
+            eprintln!("AdGod uninstall: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().any(|arg| arg == "--native-messaging-host")
         || native_bridge::is_native_host_invocation()
     {
@@ -113,11 +122,9 @@ pub fn run() {
 
             // 2. Setup System Tray
             let open_item = MenuItem::with_id(app, "open", "打开 AdGod", true, None::<&str>)?;
-            let toggle_item =
-                MenuItem::with_id(app, "toggle", "切换全局保护", true, None::<&str>)?;
+            let toggle_item = MenuItem::with_id(app, "toggle", "切换全局保护", true, None::<&str>)?;
             let log_item = MenuItem::with_id(app, "log", "实时过滤日志", true, None::<&str>)?;
-            let update_item =
-                MenuItem::with_id(app, "update", "检查规则更新", true, None::<&str>)?;
+            let update_item = MenuItem::with_id(app, "update", "检查规则更新", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 AdGod", true, None::<&str>)?;
             let menu = Menu::with_items(
@@ -231,7 +238,8 @@ pub fn run() {
                 {
                     let pipe_state = startup_state.clone();
                     tauri::async_runtime::spawn(async move {
-                        if let Err(err) = crate::native_bridge::start_pipe_server(pipe_state).await {
+                        if let Err(err) = crate::native_bridge::start_pipe_server(pipe_state).await
+                        {
                             tracing::warn!("Native messaging pipe stopped: {err}");
                         }
                     });
@@ -393,6 +401,13 @@ pub fn run() {
             state_for_exit.proxy.stop();
             state_for_exit.dns.stop_listener();
             let _ = win_proxy::restore_system_proxy(&state_for_exit.data_dir);
+            if state_for_exit.data_dir.join("dns_backup.json").exists() {
+                if let Err(err) =
+                    crate::system::win_dns::restore_system_dns_dhcp(&state_for_exit.data_dir)
+                {
+                    tracing::error!("Failed to restore system DNS during exit: {err}");
+                }
+            }
         }
     });
 }

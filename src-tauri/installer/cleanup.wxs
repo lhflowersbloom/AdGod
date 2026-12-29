@@ -1,0 +1,12 @@
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <ComponentGroup Id="AdGodCleanupGroup" />
+    <Property Id="DELETEAPPDATA" Secure="yes" />
+    <CustomAction Id="AdGodUnregister" FileKey="Path" ExeCommand="--uninstall-cleanup" Execute="deferred" Impersonate="yes" Return="check" />
+    <CustomAction Id="AdGodPurge" FileKey="Path" ExeCommand="--uninstall-cleanup --purge" Execute="deferred" Impersonate="yes" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="AdGodUnregister" Before="RemoveFiles">Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT (DELETEAPPDATA="1")</Custom>
+      <Custom Action="AdGodPurge" Before="AdGodUnregister">Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND DELETEAPPDATA="1"</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

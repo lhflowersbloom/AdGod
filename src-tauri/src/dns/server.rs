@@ -86,7 +86,9 @@ impl DnsService {
         self.filter.check_domain(domain)
     }
 
-    fn current_server(&self) -> Option<(DnsServerPreset, DnsBlockingMode, bool, bool, Option<String>)> {
+    fn current_server(
+        &self,
+    ) -> Option<(DnsServerPreset, DnsBlockingMode, bool, bool, Option<String>)> {
         let cfg = self.settings.read().ok()?;
         let active = cfg.protection_enabled && cfg.dns.enabled;
         let server = cfg
@@ -107,14 +109,38 @@ impl DnsService {
     }
 
     pub async fn start_listener(&self, port: u16) {
+        if let Err(e) = self.try_start_listener(port).await {
+            tracing::warn!("DNS listener: {e}");
+        }
+    }
+
+    pub async fn try_start_listener(&self, port: u16) -> Result<(), String> {
         let mut slot = self.running.lock().await;
         if let Some(cur) = slot.as_ref() {
-            if cur.port == port
-                && !cur.cancel.is_cancelled()
-                && cur.handles.iter().any(|h| !h.is_finished())
-            {
-                return;
+            if cur.port == port {
+                if !cur.cancel.is_cancelled() && cur.handles.iter().all(|h| !h.is_finished()) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "DNS listener on port {port} is still stopping; retry shortly"
+                ));
             }
+        }
+        // Keep the previous port alive until every new socket is ready.
+        let mut sockets = Vec::new();
+        for addr in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        ] {
+            let udp = match UdpSocket::bind(addr).await {
+                Ok(socket) => socket,
+                Err(e) => return Err(format!("DNS UDP {addr}: {e}")),
+            };
+            let tcp = match TcpListener::bind(addr).await {
+                Ok(listener) => listener,
+                Err(e) => return Err(format!("DNS TCP {addr}: {e}")),
+            };
+            sockets.push((udp, tcp));
         }
         if let Some(prev) = slot.take() {
             prev.cancel.cancel();
@@ -128,12 +154,11 @@ impl DnsService {
             *guard = token.clone();
         }
 
-        let bind_addr: SocketAddr = SocketAddr::from(([127, 0, 0, 1], port));
-        let svc_udp = self.clone();
-        let tok_udp = token.clone();
-        let h_udp = tokio::spawn(async move {
-            match UdpSocket::bind(bind_addr).await {
-                Ok(sock) => {
+        let mut handles = Vec::new();
+        for (sock, listener) in sockets {
+            let svc_udp = self.clone();
+            let tok_udp = token.clone();
+            handles.push(tokio::spawn(async move {
                     let sock = Arc::new(sock);
                     let mut buf = vec![0u8; 4096];
                     loop {
@@ -159,17 +184,10 @@ impl DnsService {
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    tracing::warn!("DNS UDP bind {bind_addr} failed: {e}");
-                }
-            }
-        });
-
-        let svc_tcp = self.clone();
-        let tok_tcp = token.clone();
-        let h_tcp = tokio::spawn(async move {
-            if let Ok(listener) = TcpListener::bind(bind_addr).await {
+            }));
+            let svc_tcp = self.clone();
+            let tok_tcp = token.clone();
+            handles.push(tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = tok_tcp.cancelled() => break,
@@ -194,14 +212,15 @@ impl DnsService {
                         }
                     }
                 }
-            }
-        });
+            }));
+        }
 
         *slot = Some(RunningDns {
             port,
             cancel: token,
-            handles: vec![h_udp, h_tcp],
+            handles,
         });
+        Ok(())
     }
 
     pub fn stop_listener(&self) {
@@ -287,7 +306,8 @@ impl DnsService {
                         .ok()
                         .and_then(|m| m.answers().iter().map(|r| r.ttl()).min())
                         .unwrap_or(60);
-                    self.cache.insert(&domain, qtype_u16, resp_wire.clone(), ttl);
+                    self.cache
+                        .insert(&domain, qtype_u16, resp_wire.clone(), ttl);
                 }
                 let dur = start.elapsed().as_millis() as u64;
                 self.log_bus.push(FilterLogEvent::new(
@@ -359,7 +379,8 @@ impl DnsService {
                                     .ok()
                                     .and_then(|m| m.answers().iter().map(|r| r.ttl()).min())
                                     .unwrap_or(60);
-                                self.cache.insert(host, RecordType::A.into(), w.clone(), ttl);
+                                self.cache
+                                    .insert(host, RecordType::A.into(), w.clone(), ttl);
                             }
                             fresh
                         }
@@ -473,7 +494,9 @@ mod tests {
 
         let cache = DnsCache::new(64);
         cache.insert("example.com", RecordType::A.into(), zero_bytes, 60);
-        let hit = cache.get("example.com", RecordType::A.into(), 0x1122).unwrap();
+        let hit = cache
+            .get("example.com", RecordType::A.into(), 0x1122)
+            .unwrap();
         let hit_msg = Message::from_vec(&hit).unwrap();
         assert_eq!(hit_msg.id(), 0x1122);
         assert_eq!(cache.stats().hits, 1);

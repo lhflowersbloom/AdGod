@@ -18,11 +18,22 @@ use time::{Duration, OffsetDateTime};
 fn protect_private_key(raw: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
-    let mut input = CRYPT_INTEGER_BLOB { cbData: raw.len() as u32, pbData: raw.as_ptr() as *mut u8 };
+    let mut input = CRYPT_INTEGER_BLOB {
+        cbData: raw.len() as u32,
+        pbData: raw.as_ptr() as *mut u8,
+    };
     let mut output = CRYPT_INTEGER_BLOB::default();
     unsafe {
-        CryptProtectData(&input, windows::core::PCWSTR::null(), None, None, None, 0, &mut output)
-            .map_err(|e| format!("保护 CA 私钥失败: {e}"))?;
+        CryptProtectData(
+            &input,
+            windows::core::PCWSTR::null(),
+            None,
+            None,
+            None,
+            0,
+            &mut output,
+        )
+        .map_err(|e| format!("保护 CA 私钥失败: {e}"))?;
         let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = LocalFree(Some(HLOCAL(output.pbData as *mut _)));
         Ok(result)
@@ -32,10 +43,11 @@ fn protect_private_key(raw: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(target_os = "windows")]
 fn unprotect_private_key(raw: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
-    use windows::Win32::Security::Cryptography::{
-        CryptUnprotectData, CRYPT_INTEGER_BLOB,
+    use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: raw.len() as u32,
+        pbData: raw.as_ptr() as *mut u8,
     };
-    let input = CRYPT_INTEGER_BLOB { cbData: raw.len() as u32, pbData: raw.as_ptr() as *mut u8 };
     let mut output = CRYPT_INTEGER_BLOB::default();
     unsafe {
         CryptUnprotectData(&input, None, None, None, None, 0, &mut output)
@@ -152,11 +164,13 @@ impl CertificateAuthority {
         let cert_pem = fs::read_to_string(cert_path).map_err(|e| e.to_string())?;
         let key_bytes = fs::read(key_path).map_err(|e| e.to_string())?;
         #[cfg(target_os = "windows")]
-        let key_pem = match String::from_utf8(unprotect_private_key(&key_bytes).unwrap_or_default()) {
+        let key_pem = match String::from_utf8(unprotect_private_key(&key_bytes).unwrap_or_default())
+        {
             Ok(value) if !value.is_empty() => value,
             _ => {
                 // Migrate an existing pre-DPAPI installation on first use.
-                let legacy = String::from_utf8(key_bytes).map_err(|_| "CA 私钥格式无效".to_string())?;
+                let legacy =
+                    String::from_utf8(key_bytes).map_err(|_| "CA 私钥格式无效".to_string())?;
                 let protected = protect_private_key(legacy.as_bytes())?;
                 fs::write(key_path, protected).map_err(|e| e.to_string())?;
                 legacy
@@ -165,8 +179,8 @@ impl CertificateAuthority {
         #[cfg(not(target_os = "windows"))]
         let key_pem = String::from_utf8(key_bytes).map_err(|_| "CA 私钥格式无效".to_string())?;
         let issuer_key = KeyPair::from_pem(&key_pem).map_err(|e| format!("Key parse err: {e}"))?;
-        let mut params =
-            CertificateParams::from_ca_cert_pem(&cert_pem).map_err(|e| format!("CA parse err: {e}"))?;
+        let mut params = CertificateParams::from_ca_cert_pem(&cert_pem)
+            .map_err(|e| format!("CA parse err: {e}"))?;
         params.key_identifier_method = KeyIdMethod::Sha256;
         let issuer_cert = params
             .self_signed(&issuer_key)
@@ -275,7 +289,10 @@ impl CertificateAuthority {
         }
 
         let (leaf_der, leaf_key_der, ca_der) = {
-            let mat = self.material.lock().map_err(|_| "CA mutex poisoned".to_string())?;
+            let mat = self
+                .material
+                .lock()
+                .map_err(|_| "CA mutex poisoned".to_string())?;
             let mut params = CertificateParams::default();
             let mut dn = DistinguishedName::new();
             dn.push(DnType::CommonName, clean_primary.clone());
@@ -376,11 +393,10 @@ mod tests {
         // Reload from disk (simulates app restart)
         let ca2 = CertificateAuthority::load_or_create(&tmp).unwrap();
         let server_cfg = ca2.server_config_for_host("example.test").unwrap();
+        assert_eq!(server_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
 
         let mut roots = RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(original_root_der))
-            .unwrap();
+        roots.add(CertificateDer::from(original_root_der)).unwrap();
         let client_cfg = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -444,7 +460,10 @@ mod tests {
         // Handshake using SNI hostname
         let t1 = TcpStream::connect(addr).await.unwrap();
         let mut c1 = TlsConnector::from(client_cfg.clone())
-            .connect(ServerName::try_from("sni.example.test".to_string()).unwrap(), t1)
+            .connect(
+                ServerName::try_from("sni.example.test".to_string()).unwrap(),
+                t1,
+            )
             .await
             .unwrap();
         let mut b1 = Vec::new();

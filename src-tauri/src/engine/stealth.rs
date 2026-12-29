@@ -23,12 +23,12 @@ fn is_search_engine(host: &str) -> bool {
 
 fn registrable_root(host: &str) -> String {
     let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let parts: Vec<&str> = clean.split('.').collect();
-    if parts.len() >= 2 {
-        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
-    } else {
-        clean
+    if clean.parse::<std::net::IpAddr>().is_ok() {
+        return clean;
     }
+    psl::domain_str(&clean)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or(clean)
 }
 
 pub fn is_third_party(req_host: &str, source_host: &str) -> bool {
@@ -102,18 +102,20 @@ pub fn apply_request_stealth(
     }
 
     // 3. Hide Referer for search queries or third-party requests
-    if let Some(ref_val) = headers.get(REFERER).and_then(|v| v.to_str().ok()).map(String::from) {
+    if let Some(ref_val) = headers
+        .get(REFERER)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+    {
         if let Ok(ref_url) = Url::parse(&ref_val) {
             let ref_host = ref_url.host_str().unwrap_or("");
             if cfg.hide_search_queries && is_search_engine(ref_host) {
                 headers.remove(REFERER);
                 actions.push("Hidden search query Referer".into());
             } else if cfg.hide_referer && is_third_party(req_host, ref_host) {
-                if let Ok(origin_only) = HeaderValue::from_str(&format!(
-                    "{}://{}/",
-                    ref_url.scheme(),
-                    ref_host
-                )) {
+                if let Ok(origin_only) =
+                    HeaderValue::from_str(&format!("{}://{}/", ref_url.scheme(), ref_host))
+                {
                     headers.insert(REFERER, origin_only);
                     actions.push("Trimmed 3rd-party Referer to origin".into());
                 }
@@ -166,7 +168,10 @@ pub fn apply_response_stealth(
 
     if cfg.third_party_cookie_ttl_minutes == 0 {
         headers.remove(SET_COOKIE);
-        actions.push(format!("Removed {} 3rd-party Set-Cookie header(s)", existing.len()));
+        actions.push(format!(
+            "Removed {} 3rd-party Set-Cookie header(s)",
+            existing.len()
+        ));
     } else {
         let max_age = cfg.third_party_cookie_ttl_minutes.saturating_mul(60);
         headers.remove(SET_COOKIE);
@@ -222,11 +227,15 @@ mod tests {
         let cfg = StealthSettings::default();
         let mut url = "https://example.com/page?id=42&utm_source=google&fbclid=abc&spm=1.2".into();
         let mut headers = HeaderMap::new();
-        headers.insert(REFERER, HeaderValue::from_static("https://www.google.com/search?q=secret"));
+        headers.insert(
+            REFERER,
+            HeaderValue::from_static("https://www.google.com/search?q=secret"),
+        );
         headers.insert("x-client-data", HeaderValue::from_static("telemetry"));
         headers.insert(COOKIE, HeaderValue::from_static("sid=123"));
 
-        let actions = apply_request_stealth(&mut url, &mut headers, "example.com", "other.org", &cfg);
+        let actions =
+            apply_request_stealth(&mut url, &mut headers, "example.com", "other.org", &cfg);
         assert_eq!(url, "https://example.com/page?id=42");
         assert!(headers.get(DNT).is_some());
         assert!(headers.get("sec-gpc").is_some());
@@ -250,5 +259,14 @@ mod tests {
         let out = headers.get(SET_COOKIE).unwrap().to_str().unwrap();
         assert!(out.contains("Max-Age=300"));
         assert!(!out.contains("31536000"));
+    }
+
+    #[test]
+    fn registrable_root_uses_public_suffix_boundaries() {
+        assert!(!is_third_party("cdn.example.co.uk", "www.example.co.uk"));
+        assert!(is_third_party("cdn.other.co.uk", "www.example.co.uk"));
+        assert!(is_third_party("a.b", "c.b"));
+        assert!(!is_third_party("EXAMPLE.COM.", "www.example.com"));
+        assert!(is_third_party("127.0.0.1", "127.0.0.2"));
     }
 }

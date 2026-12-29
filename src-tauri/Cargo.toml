@@ -35,7 +35,8 @@ rustls = { version = "0.23", features = ["ring"] }
 rustls-pemfile = "2"
 webpki-roots = "0.26"
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "json", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "json", "socks", "stream"] }
+futures-util = "0.3"
 base64 = "0.22"
 
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver"] }
@@ -43,6 +44,7 @@ arc-swap = "1.7"
 flate2 = "1.0"
 brotli = "7"
 url = "2.5"
+psl = "2.1"
 regex = "1.11"
 lru = "0.12"
 dashmap = "6"

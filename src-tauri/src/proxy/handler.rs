@@ -4,27 +4,51 @@ use crate::engine::adblock_engine::AdblockManager;
 use crate::engine::browsing_security::BrowsingSecurityEngine;
 use crate::engine::company_db::lookup_company_owned;
 use crate::engine::html_injector::{build_dom_shield_script, inject_into_html};
-use crate::engine::stealth::{apply_request_stealth, apply_response_stealth, webrtc_blocker_script};
+use crate::engine::stealth::{
+    apply_request_stealth, apply_response_stealth, webrtc_blocker_script,
+};
 use crate::engine::userscripts::matching_scripts;
 use crate::proxy::outbound::{resolve_active_target, should_use_proxy};
 use crate::proxy::process_lookup::ProcessInfo;
 use crate::telemetry::log_bus::{FilterLogEvent, LogBus, LogStatus};
 use crate::telemetry::sqlite::{StatKind, StatsDb};
 use arc_swap::ArcSwap;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use chrono::Utc;
-use http_body_util::{BodyExt, Full};
+use futures_util::{StreamExt, TryStreamExt};
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Body, Incoming};
 use hyper::header::{HeaderMap, HeaderValue, CONTENT_TYPE, HOST, LOCATION, REFERER};
 use hyper::{Method, Request, Response, StatusCode};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use url::Url;
 
-pub type BoxBody = Full<Bytes>;
+pub type BoxBody =
+    http_body_util::combinators::UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+type ResponseBytesStream =
+    Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+
+pub fn full_body(bytes: Bytes) -> BoxBody {
+    Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+fn stream_body<S, E>(stream: S) -> BoxBody
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let frames = stream
+        .map_ok(hyper::body::Frame::data)
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
+    StreamBody::new(frames).boxed_unsync()
+}
 
 pub const BUILTIN_HTTPS_EXCLUSIONS: &[&str] = &[
     // Financial & payment gateways
@@ -138,9 +162,9 @@ pub fn is_known_trusted_browser(exe_name: &str) -> bool {
 }
 
 const TRANSPARENT_GIF: &[u8] = &[
-    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00,
-    0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
 ];
 
 #[derive(Clone)]
@@ -168,11 +192,12 @@ impl ProxyContext {
                 let dns = self.0.clone();
                 let host = name.as_str().to_string();
                 Box::pin(async move {
-                    let ips = dns
-                        .resolve_ip(&host)
-                        .await
-                        .map_err(|e| Box::new(std::io::Error::new(std::io::ErrorKind::Other, e)) as Box<dyn std::error::Error + Send + Sync>)?;
-                    let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+                    let ips = dns.resolve_ip(&host).await.map_err(|e| {
+                        Box::new(std::io::Error::new(std::io::ErrorKind::Other, e))
+                            as Box<dyn std::error::Error + Send + Sync>
+                    })?;
+                    let addrs: Vec<SocketAddr> =
+                        ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
                     let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
                     Ok(iter)
                 })
@@ -189,7 +214,7 @@ impl ProxyContext {
             .dns_resolver(Arc::new(AdGodResolver(dns)))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .read_timeout(UPSTREAM_READ_TIMEOUT)
             .danger_accept_invalid_certs(false)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -206,7 +231,7 @@ impl ProxyContext {
             .no_deflate()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .read_timeout(UPSTREAM_READ_TIMEOUT)
             .danger_accept_invalid_certs(false)
             .build()
             .ok()?;
@@ -436,7 +461,7 @@ fn build_blocked_response(request_type: &str, rule: &str) -> Response<BoxBody> {
         .header(CONTENT_TYPE, content_type)
         .header("x-adgod-blocked", "1")
         .header("cache-control", "no-store")
-        .body(Full::new(Bytes::from(body)))
+        .body(full_body(Bytes::from(body)))
         .unwrap();
     let _ = resp.headers_mut();
     resp
@@ -452,6 +477,8 @@ fn estimate_saved_bytes(request_type: &str) -> u64 {
         _ => 4_500,
     }
 }
+
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let mut to_remove: HashSet<String> = [
@@ -529,13 +556,15 @@ pub async fn handle_http_request(
                     return Response::builder()
                         .status(StatusCode::FOUND)
                         .header(LOCATION, loc)
-                        .body(Full::new(Bytes::from_static(b"Redirecting...")))
+                        .body(full_body(Bytes::from_static(b"Redirecting...")))
                         .unwrap();
                 }
             }
             return Response::builder()
                 .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from_static(b"Invalid or expired bypass token")))
+                .body(full_body(Bytes::from_static(
+                    b"Invalid or expired bypass token",
+                )))
                 .unwrap();
         }
     }
@@ -554,7 +583,10 @@ pub async fn handle_http_request(
     let active = cfg_snapshot.protection_enabled && filter_traffic;
 
     // 1. Browsing Security check
-    if active && cfg_snapshot.browsing_security.enabled && ctx.browsing_security.is_threat(&req_host) {
+    if active
+        && cfg_snapshot.browsing_security.enabled
+        && ctx.browsing_security.is_threat(&req_host)
+    {
         let dur = start.elapsed().as_millis() as u64;
         ctx.record_app_seen(&proc_info, true);
         ctx.log_bus.push(FilterLogEvent::new(
@@ -583,12 +615,14 @@ pub async fn handle_http_request(
             &req_host,
             4_096,
         );
-        let html = ctx.browsing_security.render_warning_html(&req_host, &full_url);
+        let html = ctx
+            .browsing_security
+            .render_warning_html(&req_host, &full_url);
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/html; charset=utf-8")
             .header("x-adgod-threat-blocked", "1")
-            .body(Full::new(Bytes::from(html)))
+            .body(full_body(Bytes::from(html)))
             .unwrap();
     }
 
@@ -661,15 +695,14 @@ pub async fn handle_http_request(
         );
     }
 
-    // Collect request body
-    let body_bytes = match req.into_body().collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(e) => {
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from(format!("Read body error: {e}"))))
-                .unwrap();
-        }
+    // Preserve Hyper's length hint and backpressure. A consumed stream cannot be retried.
+    let incoming = req.into_body();
+    let empty = incoming.is_end_stream();
+    let retry_direct = empty && method.is_safe() && cfg_snapshot.outbound_proxy.fallback_to_direct;
+    let body = if empty {
+        reqwest::Body::default()
+    } else {
+        reqwest::Body::wrap(incoming)
     };
 
     strip_hop_by_hop(&mut headers);
@@ -699,10 +732,8 @@ pub async fn handle_http_request(
         None
     };
 
-    let send_once = |client: &reqwest::Client| {
-        let mut r = client
-            .request(method.clone(), &full_url)
-            .body(body_bytes.clone());
+    let send_once = |client: &reqwest::Client, body: reqwest::Body| {
+        let mut r = client.request(method.clone(), &full_url).body(body);
         for (k, v) in headers.iter() {
             r = r.header(k, v);
         }
@@ -710,15 +741,15 @@ pub async fn handle_http_request(
     };
 
     let up_resp = if let Some((proxy_label, proxied_client)) = proxied_entry {
-        match send_once(&proxied_client).await {
+        match send_once(&proxied_client, body).await {
             Ok(r) => {
                 stealth_actions.push(format!("Via Proxy: {proxy_label}"));
                 r
             }
-            Err(e) if cfg_snapshot.outbound_proxy.fallback_to_direct => {
+            Err(e) if retry_direct => {
                 let proxy_err = format_error_chain(&e);
                 tracing::warn!("Upstream proxy {proxy_label} error for {req_host}: {proxy_err}; falling back to direct");
-                match send_once(&ctx.upstream_direct).await {
+                match send_once(&ctx.upstream_direct, reqwest::Body::default()).await {
                     Ok(r) => {
                         stealth_actions.push("Proxy failed → Direct fallback".into());
                         r
@@ -749,7 +780,7 @@ pub async fn handle_http_request(
                         return Response::builder()
                             .status(StatusCode::BAD_GATEWAY)
                             .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                            .body(Full::new(Bytes::from(msg)))
+                            .body(full_body(Bytes::from(msg)))
                             .unwrap();
                     }
                 }
@@ -778,12 +809,12 @@ pub async fn handle_http_request(
                 return Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
                     .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(Full::new(Bytes::from(msg)))
+                    .body(full_body(Bytes::from(msg)))
                     .unwrap();
             }
         }
     } else {
-        match send_once(&ctx.upstream_direct).await {
+        match send_once(&ctx.upstream_direct, body).await {
             Ok(r) => r,
             Err(e) => {
                 let direct_err = format_error_chain(&e);
@@ -809,7 +840,7 @@ pub async fn handle_http_request(
                 return Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
                     .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(Full::new(Bytes::from(msg)))
+                    .body(full_body(Bytes::from(msg)))
                     .unwrap();
             }
         }
@@ -820,60 +851,107 @@ pub async fn handle_http_request(
     for (k, v) in up_resp.headers().iter() {
         resp_headers.append(k, v.clone());
     }
-    let raw_body = match up_resp.bytes().await {
-        Ok(b) => b.to_vec(),
-        Err(e) => {
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Full::new(Bytes::from(format!("Upstream read err: {e}"))))
-                .unwrap();
-        }
-    };
-
+    let content_len = resp_headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    let is_html = resp_headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false);
     strip_hop_by_hop(&mut resp_headers);
 
     // 5. Response stealth mode (3rd-party cookies)
     if active && !allowlisted {
-        let mut resp_stealth =
-            apply_response_stealth(&mut resp_headers, &req_host, &source_host, &cfg_snapshot.stealth);
+        let mut resp_stealth = apply_response_stealth(
+            &mut resp_headers,
+            &req_host,
+            &source_host,
+            &cfg_snapshot.stealth,
+        );
         stealth_actions.append(&mut resp_stealth);
     }
 
-    // 6. HTML Cosmetic CSS + WebRTC blocker + Userscripts injection
-    let mut final_body = raw_body;
-    if active && !allowlisted && status == StatusCode::OK {
-        let (selectors, adblock_css) = if cfg_snapshot.ad_blocker.enabled {
-            ctx.adblock.get_cosmetic_css(&full_url)
+    // Collect HTML only up to the injection cap. If it exceeds the cap, replay
+    // the collected prefix and continue with the live upstream stream.
+    let upstream_stream = up_resp.bytes_stream();
+    let (mut final_body, response_stream): (Option<Vec<u8>>, Option<ResponseBytesStream>) =
+        if is_html {
+            let mut stream = upstream_stream;
+            let mut collected = BytesMut::with_capacity(64 * 1024);
+            let mut overflow = false;
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(e) => {
+                        return Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .body(full_body(Bytes::from(format!("Upstream read err: {e}"))))
+                            .unwrap();
+                    }
+                };
+                if collected.len().saturating_add(chunk.len()) > 8 * 1024 * 1024 {
+                    collected.extend_from_slice(&chunk);
+                    overflow = true;
+                    break;
+                }
+                collected.extend_from_slice(&chunk);
+            }
+            if overflow {
+                let prefix = collected.freeze();
+                let replay =
+                    futures_util::stream::once(async move { Ok::<Bytes, reqwest::Error>(prefix) })
+                        .chain(stream);
+                (None, Some(Box::pin(replay)))
+            } else {
+                (Some(collected.to_vec()), None)
+            }
         } else {
-            (vec![], String::new())
+            (None, Some(Box::pin(upstream_stream)))
         };
-        let mut scripts: Vec<(String, String)> = Vec::new();
-        if cfg_snapshot.ad_blocker.enabled {
-            let domain_selectors = ctx.adblock.get_domain_cosmetic_selectors(&req_host);
-            scripts.push((
-                "AdGod DOM Shield".into(),
-                build_dom_shield_script(&domain_selectors),
-            ));
-        }
-        if cfg_snapshot.stealth.enabled && cfg_snapshot.stealth.block_webrtc {
-            scripts.push(("AdGod WebRTC Guard".into(), webrtc_blocker_script().into()));
-        }
-        for s in matching_scripts(&cfg_snapshot.extensions, &full_url) {
-            scripts.push((s.name.clone(), s.code.clone()));
-        }
-        let script_refs: Vec<(&str, &str)> = scripts
-            .iter()
-            .map(|(n, c)| (n.as_str(), c.as_str()))
-            .collect();
-        let (maybe_body, did_inject) =
-            inject_into_html(&mut resp_headers, final_body, &selectors, &adblock_css, &script_refs);
-        final_body = maybe_body;
-        if did_inject {
-            stealth_actions.push(format!(
-                "Injected {} CSS selector(s), {} script(s)",
-                selectors.len(),
-                script_refs.len()
-            ));
+
+    // 6. HTML Cosmetic CSS + WebRTC blocker + Userscripts injection
+    if let Some(body) = final_body.as_mut() {
+        if active && !allowlisted && status == StatusCode::OK {
+            let (selectors, adblock_css) = if cfg_snapshot.ad_blocker.enabled {
+                ctx.adblock.get_cosmetic_css(&full_url)
+            } else {
+                (vec![], String::new())
+            };
+            let mut scripts: Vec<(String, String)> = Vec::new();
+            if cfg_snapshot.ad_blocker.enabled {
+                let domain_selectors = ctx.adblock.get_domain_cosmetic_selectors(&req_host);
+                scripts.push((
+                    "AdGod DOM Shield".into(),
+                    build_dom_shield_script(&domain_selectors),
+                ));
+            }
+            if cfg_snapshot.stealth.enabled && cfg_snapshot.stealth.block_webrtc {
+                scripts.push(("AdGod WebRTC Guard".into(), webrtc_blocker_script().into()));
+            }
+            for s in matching_scripts(&cfg_snapshot.extensions, &full_url) {
+                scripts.push((s.name.clone(), s.code.clone()));
+            }
+            let script_refs: Vec<(&str, &str)> = scripts
+                .iter()
+                .map(|(n, c)| (n.as_str(), c.as_str()))
+                .collect();
+            let (maybe_body, did_inject) = inject_into_html(
+                &mut resp_headers,
+                std::mem::take(body),
+                &selectors,
+                &adblock_css,
+                &script_refs,
+            );
+            *body = maybe_body;
+            if did_inject {
+                stealth_actions.push(format!(
+                    "Injected {} CSS selector(s), {} script(s)",
+                    selectors.len(),
+                    script_refs.len()
+                ));
+            }
         }
     }
 
@@ -911,14 +989,35 @@ pub async fn handle_http_request(
         0,
     );
 
-    let mut out_resp = Response::new(Full::new(Bytes::from(final_body)));
+    let body_was_buffered = final_body.is_some();
+    let body = match final_body {
+        Some(body) => full_body(Bytes::from(body)),
+        None => stream_body(response_stream.expect("stream response body retained")),
+    };
+    let mut out_resp = Response::new(body);
     *out_resp.status_mut() = status;
     // Remove stale Content-Length if injection didn't touch it? Match exact body length!
-    resp_headers.insert(
-        hyper::header::CONTENT_LENGTH,
-        HeaderValue::from_str(&out_resp.body().size_hint().exact().unwrap_or(0).to_string())
-            .unwrap_or_else(|_| HeaderValue::from_static("0")),
-    );
+    if body_was_buffered {
+        if let Some(exact) = out_resp.body().size_hint().exact() {
+            resp_headers.insert(
+                hyper::header::CONTENT_LENGTH,
+                HeaderValue::from_str(&exact.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
+            );
+        }
+    } else if !is_html {
+        if let Some(original_len) = content_len {
+            resp_headers.insert(
+                hyper::header::CONTENT_LENGTH,
+                HeaderValue::from_str(&original_len.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
+            );
+        } else {
+            resp_headers.remove(hyper::header::CONTENT_LENGTH);
+        }
+    } else {
+        resp_headers.remove(hyper::header::CONTENT_LENGTH);
+    }
     *out_resp.headers_mut() = resp_headers;
     out_resp
 }
@@ -929,6 +1028,22 @@ mod tests {
     use crate::telemetry::log_bus::LogBus;
     use crate::telemetry::sqlite::StatsDb;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn response_body_stream_yields_chunks_without_collecting_all_bytes() {
+        use futures_util::stream;
+        use http_body_util::BodyExt;
+        let body = stream_body(stream::iter(vec![
+            Ok::<_, std::io::Error>(Bytes::from_static(b"first")),
+            Ok::<_, std::io::Error>(Bytes::from_static(b"second")),
+        ]));
+        let mut body = Box::pin(body);
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first, "first");
+        let second = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(second, "second");
+        assert!(body.frame().await.is_none());
+    }
 
     #[test]
     fn browser_only_https_skips_desktop_apps_and_excludes_lan_and_banks() {
@@ -1073,8 +1188,8 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_proxy_smoke_test_google_and_chatgpt() {
-        let proxy_uri = std::env::var("ADGOD_SMOKE_PROXY")
-            .unwrap_or_else(|_| "http://127.0.0.1:7890".into());
+        let proxy_uri =
+            std::env::var("ADGOD_SMOKE_PROXY").unwrap_or_else(|_| "http://127.0.0.1:7890".into());
         let mut cfg = AppSettings::default();
         cfg.outbound_proxy.auto_chain = true;
         cfg.outbound_proxy.manual_proxy = proxy_uri.clone();
