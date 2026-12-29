@@ -10,6 +10,8 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DnsAdapterBackup {
+    #[serde(rename = "Owner", default)]
+    owner: Option<uuid::Uuid>,
     #[serde(rename = "InterfaceIndex")]
     interface_index: u32,
     #[serde(rename = "Dhcp", default)]
@@ -47,12 +49,27 @@ pub fn is_elevated() -> bool {
     }
 }
 
+#[cfg(windows)]
+fn dns_lock(dir: &Path) -> Result<std::fs::File, String> {
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("dns.lock"))
+        .map_err(|e| e.to_string())?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 pub fn set_system_dns_localhost(data_dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         if !is_elevated() {
             return Err("绑定系统网卡 DNS (127.0.0.1:53) 需要管理员权限，请右键以管理员身份运行 AdGod，或继续使用免提权的代理内置 DoH/DoT 引擎。".into());
         }
+        let owner = super::win_proxy::ensure_guard()?;
+        let _lock = dns_lock(data_dir)?;
         let backup_path = data_dir.join("dns_backup.json");
         if backup_path.exists() {
             return Err("已有 DNS 备份，请先恢复原 DNS 再重新接管。".into());
@@ -98,13 +115,28 @@ $result | ConvertTo-Json -Compress
             return Err("DNS 备份不完整，已取消接管。".into());
         }
         use std::io::Write;
-        let mut file = std::fs::File::create_new(&backup_path).map_err(|e| e.to_string())?;
-        file.write_all(raw.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
+        // Preserve all adapter fields (including InterfaceGuid) for PowerShell.
+        let mut records: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let list = match &mut records {
+            serde_json::Value::Array(list) => list.as_mut_slice(),
+            single => std::slice::from_mut(single),
+        };
+        for record in list {
+            record["Owner"] = owner.to_string().into();
+        }
+        let tmp = data_dir.join(format!("dns-{owner}.tmp"));
+        let mut file = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+        let saved = file
+            .write_all(records.to_string().as_bytes())
+            .and_then(|_| file.sync_all());
         drop(file);
-        if let Err(e) = run_dns_script(&backup_path, "apply") {
-            return match restore_system_dns_dhcp(data_dir) {
+        if let Err(e) = saved.and_then(|_| std::fs::rename(&tmp, &backup_path)) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e.to_string());
+        }
+        if let Err(e) = run_dns_script(&backup_path, "apply", Some(owner)) {
+            return match restore_locked(&backup_path, Some(owner)) {
                 Ok(()) => Err(e),
                 Err(rb) => Err(format!("{e}；回滚未完成，已保留备份：{rb}")),
             };
@@ -118,7 +150,7 @@ $result | ConvertTo-Json -Compress
 }
 
 #[cfg(windows)]
-fn run_dns_script(path: &Path, mode: &str) -> Result<(), String> {
+fn run_dns_script(path: &Path, mode: &str, owner: Option<uuid::Uuid>) -> Result<(), String> {
     let out = Command::new("powershell")
         .args([
             "-NoProfile",
@@ -128,6 +160,11 @@ fn run_dns_script(path: &Path, mode: &str) -> Result<(), String> {
         ])
         .env("ADGOD_DNS_BACKUP", path)
         .env("ADGOD_DNS_MODE", mode)
+        .env("ADGOD_DNS_SERIALIZE", "1")
+        .env(
+            "ADGOD_DNS_OWNER",
+            owner.map(|v| v.to_string()).unwrap_or_default(),
+        )
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| e.to_string())?;
@@ -138,20 +175,57 @@ fn run_dns_script(path: &Path, mode: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn restore_locked(path: &Path, owner: Option<uuid::Uuid>) -> Result<(), String> {
+    run_dns_script(path, "restore", owner)?;
+    std::fs::remove_file(path).map_err(|e| format!("清理 DNS 备份失败: {e}"))
+}
+
+#[cfg(windows)]
+fn owned_by(raw: &str, id: uuid::Uuid) -> bool {
+    let matches = |a: &DnsAdapterBackup| a.owner == Some(id);
+    if raw.trim_start().starts_with('[') {
+        serde_json::from_str::<Vec<DnsAdapterBackup>>(raw)
+            .is_ok_and(|list| !list.is_empty() && list.iter().all(matches))
+    } else {
+        serde_json::from_str::<DnsAdapterBackup>(raw).is_ok_and(|a| matches(&a))
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn recover_owned_dns(dir: &Path, id: uuid::Uuid) {
+    let path = dir.join("dns_backup.json");
+    if !path.exists() {
+        return;
+    }
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        let Ok(_lock) = dns_lock(dir) else { continue };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        if !owned_by(&raw, id) || restore_locked(&path, Some(id)).is_ok() {
+            return;
+        }
+    }
+}
+
 pub fn restore_system_dns_dhcp(data_dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         if !is_elevated() {
             return Err("恢复系统网卡 DNS 需要管理员权限。".into());
         }
+        let _lock = dns_lock(data_dir)?;
         let backup_path = data_dir.join("dns_backup.json");
         if !backup_path.exists() {
             return Err(
                 "找不到 AdGod 保存的网卡 DNS 配置，已拒绝重置为 DHCP 以免丢失用户设置。".into(),
             );
         }
-        run_dns_script(&backup_path, "restore")?;
-        std::fs::remove_file(backup_path).map_err(|e| format!("清理 DNS 备份失败: {e}"))
+        restore_locked(&backup_path, None)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -162,6 +236,19 @@ pub fn restore_system_dns_dhcp(data_dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_requires_its_own_complete_snapshot() {
+        let id = uuid::Uuid::new_v4();
+        let row = format!(r#"{{"InterfaceIndex":7,"Owner":"{id}"}}"#);
+        assert!(owned_by(&row, id));
+        assert!(owned_by(&format!("[{row},{row}]"), id));
+        assert!(!owned_by(&row, uuid::Uuid::new_v4()));
+        assert!(!owned_by(&format!(r#"[{row},{{"InterfaceIndex":8}}]"#), id));
+        assert!(!owned_by("[]", id));
+        assert!(!owned_by("{", id));
+    }
 
     #[test]
     fn dns_backup_deserializes_ipv4_ipv6_and_legacy_records() {

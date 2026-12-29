@@ -108,6 +108,13 @@ impl DnsService {
         ))
     }
 
+    pub fn listening_port(&self) -> Option<u16> {
+        let slot = self.running.try_lock().ok()?;
+        let running = slot.as_ref()?;
+        (!running.cancel.is_cancelled() && running.handles.iter().all(|h| !h.is_finished()))
+            .then_some(running.port)
+    }
+
     pub async fn start_listener(&self, port: u16) {
         if let Err(e) = self.try_start_listener(port).await {
             tracing::warn!("DNS listener: {e}");
@@ -121,9 +128,13 @@ impl DnsService {
                 if !cur.cancel.is_cancelled() && cur.handles.iter().all(|h| !h.is_finished()) {
                     return Ok(());
                 }
-                return Err(format!(
-                    "DNS listener on port {port} is still stopping; retry shortly"
-                ));
+                // A cancelled listener cannot be reused on a rapid off/on toggle.
+                let old = slot.take().unwrap();
+                old.cancel.cancel();
+                for task in old.handles {
+                    task.abort();
+                    let _ = task.await;
+                }
             }
         }
         // Keep the previous port alive until every new socket is ready.

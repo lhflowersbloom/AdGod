@@ -152,6 +152,8 @@ fn merge_overrides(existing: Option<&str>) -> String {
 mod guard;
 #[cfg(windows)]
 pub use guard::run_guard;
+#[cfg(windows)]
+pub(super) use guard::ensure_guard;
 
 pub fn enable_system_proxy(data_dir: &Path, host: &str, port: u16) -> Result<(), String> {
     #[cfg(target_os = "windows")]

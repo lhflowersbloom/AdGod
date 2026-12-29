@@ -256,6 +256,8 @@ export const zhCN = {
     hitRate: "命中率",
     portTitle: "监听端口与系统接管",
     portDesc: "默认 5353 端口无需管理员权限，AdGod HTTP/HTTPS 代理自动调用本引擎进行 DoH/DoT 解析与广告拦截。",
+    notListening: "未监听",
+    recoveryPending: "系统 DNS 备份尚未恢复，网络解析可能受影响。请以管理员身份运行 AdGod 并恢复 DNS。",
     bindPort53: "接管系统网卡 DNS (Port 53)",
     restoreDns: "恢复网卡 DHCP DNS",
     userRulesTitle: "自定义 DNS 规则",

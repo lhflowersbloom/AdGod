@@ -34,6 +34,8 @@ pub struct DashboardSnapshot {
     pub total_ad_rules: usize,
     pub total_dns_rules: usize,
     pub dns_cache: DnsCacheStats,
+    pub dns_listening_port: Option<u16>,
+    pub dns_backup_present: bool,
     pub stats_24h: StatisticsBundle,
     pub is_elevated: bool,
     pub data_dir: String,
@@ -68,6 +70,8 @@ pub fn get_dashboard_state(state: State<'_, AppState>) -> DashboardSnapshot {
         total_ad_rules: state.adblock.total_rules(),
         total_dns_rules: state.dns.rule_count(),
         dns_cache: state.dns.cache_stats(),
+        dns_listening_port: state.dns.listening_port(),
+        dns_backup_present: state.data_dir.join("dns_backup.json").exists(),
         stats_24h: state.stats_db.query_bundle("24h"),
         is_elevated: win_dns::is_elevated(),
         data_dir: state.data_dir.to_string_lossy().to_string(),
@@ -423,14 +427,21 @@ pub async fn update_dns_settings(
         return Err("请先通过系统 DNS 接管或恢复按钮切换网卡设置。".into());
     }
     let mut cfg = state.snapshot_settings();
+    if dns.enabled {
+        state.dns.try_start_listener(dns.listen_port).await?;
+    }
+    let enabled = dns.enabled;
     cfg.dns = dns;
-    let saved = state.save_and_sync(cfg)?;
-    if prev.listen_port != saved.dns.listen_port || prev.enabled != saved.dns.enabled {
-        if saved.dns.enabled {
-            state.dns.start_listener(saved.dns.listen_port).await;
+    if let Err(err) = state.save_and_sync(cfg) {
+        if prev.enabled {
+            state.dns.start_listener(prev.listen_port).await;
         } else {
             state.dns.stop_listener();
         }
+        return Err(err);
+    }
+    if !enabled {
+        state.dns.stop_listener();
     }
     Ok(get_dashboard_state(state))
 }
@@ -503,18 +514,27 @@ pub async fn apply_system_dns_port53(
     state.dns.try_start_listener(53).await?;
     if let Err(e) = win_dns::set_system_dns_localhost(&state.data_dir) {
         if !state.data_dir.join("dns_backup.json").exists() {
-            state.dns.start_listener(cfg.dns.listen_port).await;
+            if cfg.dns.enabled {
+                state.dns.start_listener(cfg.dns.listen_port).await;
+            } else {
+                state.dns.stop_listener();
+            }
         }
         return Err(e);
     }
     let previous_port = cfg.dns.listen_port;
+    let was_enabled = cfg.dns.enabled;
     cfg.dns.enabled = true;
     cfg.dns.listen_port = 53;
     cfg.dns.system_dns_port53 = true;
     if let Err(err) = state.save_and_sync(cfg) {
         win_dns::restore_system_dns_dhcp(&state.data_dir)
             .map_err(|e| format!("{err}；恢复 DNS 失败：{e}"))?;
-        state.dns.start_listener(previous_port).await;
+        if was_enabled {
+            state.dns.start_listener(previous_port).await;
+        } else {
+            state.dns.stop_listener();
+        }
         return Err(err);
     }
     Ok(get_dashboard_state(state))

@@ -101,6 +101,7 @@ pub fn run() {
         .setup(move |app| {
             // Only the primary instance may recover a previous session.
             win_proxy::recover_stale_proxy_on_startup(&state_for_setup.data_dir);
+            state_for_setup.reconcile_system_dns();
             native_bridge::register_native_host(&state_for_setup.data_dir);
             // 1. Setup Windows 11 Mica & DWM rounded corners
             if let Some(win) = app.get_webview_window("main") {
@@ -397,15 +398,9 @@ pub fn run() {
         if let RunEvent::Exit = event {
             state_for_exit.bridge.stop();
             state_for_exit.proxy.stop();
-            state_for_exit.dns.stop_listener();
             let _ = win_proxy::restore_system_proxy(&state_for_exit.data_dir);
-            if state_for_exit.data_dir.join("dns_backup.json").exists() {
-                if let Err(err) =
-                    crate::system::win_dns::restore_system_dns_dhcp(&state_for_exit.data_dir)
-                {
-                    tracing::error!("Failed to restore system DNS during exit: {err}");
-                }
-            }
+            state_for_exit.reconcile_system_dns();
+            state_for_exit.dns.stop_listener();
         }
     });
 }

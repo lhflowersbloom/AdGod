@@ -266,6 +266,31 @@ impl AppState {
         });
     }
 
+    /// Run only in the primary instance. An unprivileged launch must keep the
+    /// resolver running if a previous session left adapters pointing to it.
+    pub fn reconcile_system_dns(&self) {
+        let backup = self.data_dir.join("dns_backup.json");
+        if backup.exists() {
+            if let Err(err) = crate::system::win_dns::restore_system_dns_dhcp(&self.data_dir) {
+                tracing::warn!("System DNS recovery pending: {err}");
+            }
+        }
+        let mut cfg = self.snapshot_settings();
+        let pending = backup.exists();
+        if pending {
+            cfg.dns.enabled = true;
+            cfg.dns.listen_port = 53;
+        } else if cfg.dns.system_dns_port53 {
+            cfg.dns.listen_port = 5353;
+        } else {
+            return;
+        }
+        cfg.dns.system_dns_port53 = pending;
+        if let Err(err) = self.save_light(cfg, false) {
+            tracing::error!("Failed to synchronize DNS state: {err}");
+        }
+    }
+
     pub fn force_reload_adblock(&self) {
         self.engine_loading.store(true, Ordering::Relaxed);
         let cfg = self.snapshot_settings();

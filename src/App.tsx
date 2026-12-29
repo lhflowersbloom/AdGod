@@ -216,6 +216,8 @@ export function App() {
               cacheStats={snap.dnsCache}
               totalDnsRules={snap.totalDnsRules}
               isElevated={snap.isElevated}
+              listeningPort={snap.dnsListeningPort}
+              backupPresent={snap.dnsBackupPresent}
               onUpdate={rg.updateDns}
               onTestLatency={rg.testDnsLatency}
               onAddCustom={rg.addCustomDns}

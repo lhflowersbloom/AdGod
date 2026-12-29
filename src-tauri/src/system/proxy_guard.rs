@@ -11,7 +11,7 @@ use uuid::Uuid;
 // helper waits for EOF without polling, installing a service or reusing a PID.
 static GUARD: Mutex<Option<(Uuid, Child)>> = Mutex::new(None);
 
-fn ensure_guard() -> Result<Uuid, String> {
+pub(crate) fn ensure_guard() -> Result<Uuid, String> {
     let mut state = GUARD.lock().map_err(|e| e.to_string())?;
     if let Some((id, child)) = state.as_mut() {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
@@ -56,6 +56,7 @@ pub fn run_guard() {
     }
     if matches!(std::io::stdin().read(&mut [0]), Ok(0)) {
         let _ = restore(&dir, Some(id));
+        crate::system::win_dns::recover_owned_dns(&dir, id);
     }
 }
 

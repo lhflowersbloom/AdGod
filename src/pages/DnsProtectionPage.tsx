@@ -17,6 +17,8 @@ interface DnsProtectionPageProps {
   cacheStats: DnsCacheStats;
   totalDnsRules: number;
   isElevated: boolean;
+  listeningPort: number | null;
+  backupPresent: boolean;
   onUpdate: (next: DnsSettings) => Promise<void>;
   onTestLatency: (serverId: string) => Promise<number | null>;
   onAddCustom: (server: DnsServerPreset) => Promise<void>;
@@ -32,6 +34,8 @@ export function DnsProtectionPage({
   cacheStats,
   totalDnsRules,
   isElevated,
+  listeningPort,
+  backupPresent,
   onUpdate,
   onTestLatency,
   onAddCustom,
@@ -252,20 +256,25 @@ export function DnsProtectionPage({
             {dict.dns.portDesc}
           </div>
           <div className="inline-row" style={{ gap: 10, flexWrap: "wrap" }}>
-            <span className="meta-chip mono">127.0.0.1:{dns.listenPort}</span>
+            <span className="meta-chip mono">
+              {listeningPort ? `127.0.0.1:${listeningPort}` : dict.dns.notListening}
+            </span>
             <span className={`meta-chip${isElevated ? " ok" : ""}`}>
               {isElevated ? "Admin" : "Standard User"}
             </span>
             <div className="spacer" />
-            {!dns.systemDnsPort53 && (
+            {!backupPresent && (
               <button type="button" className="btn btn-sm" onClick={onBindPort53}>
                 {dict.dns.bindPort53}
               </button>
             )}
-            <button type="button" className="btn btn-sm" onClick={onRestoreDns}>
+            <button type="button" className="btn btn-sm" disabled={!backupPresent} onClick={onRestoreDns}>
               {dict.dns.restoreDns}
             </button>
           </div>
+          {backupPresent && (!isElevated || listeningPort !== 53 || !dns.systemDnsPort53) && (
+            <p role="alert" className="row-desc">{dict.dns.recoveryPending}</p>
+          )}
         </div>
       </div>
 

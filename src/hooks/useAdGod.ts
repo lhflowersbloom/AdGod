@@ -269,9 +269,13 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   );
 
   const updateDns = useCallback(async (dns: DnsSettings) => {
-    const snap = await invoke<DashboardSnapshot>("update_dns_settings", { dns });
-    setDashboard(snap);
-  }, []);
+    try {
+      const snap = await invoke<DashboardSnapshot>("update_dns_settings", { dns });
+      setDashboard(snap);
+    } catch (e) {
+      pushToast(String(e), "err");
+    }
+  }, [pushToast]);
 
   const testDnsLatency = useCallback(
     async (serverId: string) => {
@@ -309,8 +313,9 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
       pushToast("系统 DNS 已指向 127.0.0.1 和 ::1（端口 53）", "ok");
     } catch (e) {
       pushToast(String(e), "err");
+      await refreshDashboard();
     }
-  }, [pushToast]);
+  }, [pushToast, refreshDashboard]);
 
   const restoreSystemDns = useCallback(async () => {
     try {
@@ -319,8 +324,9 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
       pushToast("已按备份恢复仍由 AdGod 管理的 DNS 设置", "ok");
     } catch (e) {
       pushToast(String(e), "err");
+      await refreshDashboard();
     }
-  }, [pushToast]);
+  }, [pushToast, refreshDashboard]);
 
   const installRootCa = useCallback(async () => {
     try {

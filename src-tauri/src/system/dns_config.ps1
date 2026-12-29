@@ -1,8 +1,20 @@
 $ErrorActionPreference = 'Stop'
 if ($env:ADGOD_DNS_MODE -notin 'apply','restore') { throw 'Invalid DNS operation' }
 $apply = $env:ADGOD_DNS_MODE -eq 'apply'
+# An apply process may outlive the desktop. Hold a separate lock until all
+# cmdlets have finished, so crash recovery cannot race its remaining writes.
+$operationLock = $null
+try {
+if ($env:ADGOD_DNS_SERIALIZE -eq '1') {
+    $operationLock = [IO.File]::Open("$env:ADGOD_DNS_BACKUP.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+}
 $saved = Get-Content -Raw -LiteralPath $env:ADGOD_DNS_BACKUP | ConvertFrom-Json
 if (!$saved) { throw 'Empty DNS backup' }
+if ($env:ADGOD_DNS_OWNER) {
+    foreach ($record in $saved) {
+        if ($record.Owner -ne $env:ADGOD_DNS_OWNER) { throw 'DNS backup owner changed' }
+    }
+}
 $errorsFound = @()
 foreach ($a in $saved) {
     foreach ($family in 'IPv4','IPv6') {
@@ -23,7 +35,11 @@ foreach ($a in $saved) {
                 Set-DnsClientServerAddress -InputObject $dns -ServerAddresses @($local)
             } elseif (($dns.ServerAddresses -join ',') -eq $local) {
                 if ($dhcp) {
-                    Set-DnsClientServerAddress -InputObject $dns -ResetServerAddresses
+                    # ResetServerAddresses resets BOTH families even with a
+                    # family-specific InputObject on Windows 11.
+                    $index = [uint32]$a.InterfaceIndex
+                    $null = & "$env:SystemRoot\System32\netsh.exe" interface $family set dnsservers "name=$index" source=dhcp
+                    if ($LASTEXITCODE -ne 0) { throw "Failed to restore $family automatic DNS ($LASTEXITCODE)" }
                 } elseif ($original) {
                     Set-DnsClientServerAddress -InputObject $dns -ServerAddresses @($original)
                 } else { throw 'Missing original DNS settings' }
@@ -36,3 +52,6 @@ foreach ($a in $saved) {
 }
 Clear-DnsClientCache
 if ($errorsFound.Count) { throw ($errorsFound -join '; ') }
+} finally {
+    if ($operationLock) { $operationLock.Dispose() }
+}

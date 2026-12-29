@@ -257,6 +257,8 @@ export interface ExtensionIntegrationInfo {
 }
 
 export interface DashboardSnapshot {
+  dnsListeningPort: number | null;
+  dnsBackupPresent: boolean;
   settings: AppSettings;
   certStatus: CertStatus;
   activeSystemProxy: string | null;

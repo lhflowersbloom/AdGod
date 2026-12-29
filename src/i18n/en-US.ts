@@ -258,6 +258,8 @@ export const enUS: Dict = {
     hitRate: "Hit Rate",
     portTitle: "Listener Port & System DNS",
     portDesc: "Default port 5353 requires no elevation; AdGod HTTP/HTTPS proxy uses this engine internally.",
+    notListening: "Not listening",
+    recoveryPending: "A system DNS backup is pending. Name resolution may be affected. Run AdGod as administrator to restore DNS.",
     bindPort53: "Bind System DNS (Port 53)",
     restoreDns: "Restore DHCP DNS",
     userRulesTitle: "Custom DNS Rules",
