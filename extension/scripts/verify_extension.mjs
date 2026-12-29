@@ -40,6 +40,8 @@ function verifyTarget(browser) {
   const manifestPath = path.join(distDir, "manifest.json");
   assert.ok(fs.existsSync(manifestPath), `${distDir}/manifest.json missing`);
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const version = JSON.parse(fs.readFileSync(path.join(extDir, "../package.json"), "utf8")).version;
+  assert.equal(manifest.version, version, `[${browser}] Extension and desktop versions differ`);
   const source = browser === "firefox" ? "manifest.firefox.json" : "manifest.json";
   assert.deepEqual(manifest, JSON.parse(fs.readFileSync(path.join(extDir, source), "utf8")),
     `[${browser}] Stale manifest; rebuild the extension`);

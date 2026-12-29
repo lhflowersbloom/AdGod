@@ -2,7 +2,7 @@
 
 - **Add-on ID:** `adgod-adblocker@adgod.app`
 - **Minimum Firefox Version:** `140.0` (supports built-in `data_collection_permissions`)
-- **Version:** `1.0.0`
+- **Version:** `1.1.0`
 - **Data Collection Declaration:** `required: ["none"]` (no browsing data or telemetry is collected or transmitted outside the browser)
 
 ## Key Firefox MV3 Adaptations

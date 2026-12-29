@@ -238,7 +238,7 @@ pub async fn start_pipe_server(state: crate::state::AppState) -> Result<(), Stri
                         msg.headers
                             .get("X-AdGod-Client")
                             .cloned()
-                            .unwrap_or_else(|| "native:1.0.0:browser".into()),
+                            .unwrap_or_else(|| format!("native:{}:browser", env!("CARGO_PKG_VERSION"))),
                     )
                     .header(
                         "X-AdGod-Mode",

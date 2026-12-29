@@ -1,189 +1,100 @@
 # AdGod
 
-AdGod 是一个面向 Windows 的桌面广告拦截与隐私防护工具，使用 Rust、Tauri 和 React 构建，并提供 Chrome、Edge 与 Firefox 浏览器扩展。
+Windows 广告过滤与隐私防护工具。桌面端通过本地代理和 DNS 过滤请求，浏览器扩展负责隐藏页面广告、选择元素和管理站点规则。两者可以独立使用，也可以同步用户规则和白名单。
 
-项目仍在持续开发。系统代理、DNS 接管、HTTPS 解密和浏览器证书设置都会改变设备或浏览器的网络行为，使用前请确认自己理解这些影响。
+**[下载最新版](https://github.com/lhflowersbloom/AdGod/releases/latest) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/lhflowersbloom/AdGod/issues)**
 
-## 主要功能
+## 下载与升级
 
-- 广告、跟踪器和恶意域名拦截
-- CSS 元素隐藏、元素选择器和网页脚本
-- URL 追踪参数清理与基础隐私防护
-- 本地 DNS 过滤，支持 UDP、DoH、DoT 和 DNS 规则
-- 本地 HTTP/HTTPS 代理，可选 HTTPS 解密
-- 自定义规则、过滤订阅和网站白名单
-- 按应用查看网络请求、过滤日志和统计数据
-- Chrome、Edge、Firefox MV3 浏览器扩展
-- 桌面端与浏览器扩展之间的 Native Messaging 联动
+适用于 Windows 10 / 11 x64，需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。两个安装包都包含 Chrome、Edge 和 Firefox 扩展资源，选择一个即可。
 
-## 安装与首次使用
+| v1.1.0 下载 | 适用场景 |
+| --- | --- |
+| [EXE 安装程序](https://github.com/lhflowersbloom/AdGod/releases/download/v1.1.0/AdGod_1.1.0_x64-setup.exe) | 为当前用户安装，推荐个人使用 |
+| [MSI 安装包](https://github.com/lhflowersbloom/AdGod/releases/download/v1.1.0/AdGod_1.1.0_x64_en-US.msi) | 使用 Windows Installer 进行计算机级安装 |
+| [SHA256SUMS.txt](https://github.com/lhflowersbloom/AdGod/releases/download/v1.1.0/SHA256SUMS.txt) | 用 `Get-FileHash .\文件名 -Algorithm SHA256` 核对下载文件 |
 
-从 [GitHub Releases](https://github.com/lhflowersbloom/AdGod/releases) 下载 Windows 安装包。安装后启动 AdGod，再根据需要开启以下功能：
+本版 EXE 和 MSI 未进行代码签名，Windows 可能提示发布者未知。请从本仓库的 Releases 页面下载并核对校验值。哈希校验只能确认文件一致性，不能验证发布者身份。
 
-1. **广告过滤**：先确认规则集和保护开关状态。
-2. **HTTPS 过滤**：只有在接受本地 HTTPS 解密和根证书风险后，才安装 AdGod 根 CA。
-3. **系统代理**：开启后，Windows 网络流量会经过 AdGod 的本地代理。
-4. **系统 DNS**：开启 DNS 接管可能需要管理员权限；关闭时 AdGod 会尝试恢复之前保存的 DNS 设置。
-5. **浏览器扩展**：安装随桌面端提供的扩展，并按浏览器提示授予网站访问权限。
+**从旧版升级**：先备份自定义规则和脚本，恢复系统 DNS、关闭代理接管，从托盘退出 AdGod，再运行与原安装方式相同的安装包。升级时请保留应用数据。更新后启动桌面端，并在扩展管理页重新加载扩展。如果以前复制过扩展目录，请同步替换旧副本。
 
-关闭 AdGod 的保护功能后，已经安装的根证书不会自动删除。需要时请在设置中单独卸载 AdGod 根 CA。
+## 选择使用方式
 
-Windows 接管系统代理时会启动一个额外的 `adgod.exe --proxy-guard` 进程。主进程异常退出后，它会尝试恢复接管前的代理，并保留外部修改。若同时结束整个进程树或系统断电，恢复可能要等到下次启动。请勿手动删除 `proxy_backup.json`。
+| 目标 | 操作 | 需要注意 |
+| --- | --- | --- |
+| 只过滤网页 | 安装浏览器扩展，选择独立模式 | 无需更改系统代理、DNS 或安装根证书 |
+| 过滤使用 Windows 系统代理的应用 | 启动桌面端，确认过滤规则和系统代理设置，再开启保护 | 默认本地代理为 `127.0.0.1:18080`；自行连接网络的应用可能不经过代理 |
+| 按域名拦截 | 在 DNS 防护中选择 UDP、DoH 或 DoT 上游 | 默认监听 `5353`；接管系统 DNS 需管理员权限和可用的 `53` 端口 |
+| 过滤 HTTPS 路径和响应内容 | 阅读下方风险说明后，按需安装本地根证书并启用 HTTPS 过滤 | 只对经过 AdGod 且允许解密的连接生效 |
 
-以管理员身份接管系统 DNS 时也会启用该恢复进程。主进程异常退出后，它只恢复本次接管且仍指向本机的 DNS 设置。若整个进程树被结束、断电或网卡暂不可用，请保留 `dns_backup.json`，重新以管理员身份启动 AdGod，检查 DNS 防护页的监听端口和恢复提示。正常退出会恢复网卡 DNS，下次启动需手动重新接管。
+可以在过滤日志中按应用和域名排查误拦截。页面异常时，先将该站点临时加入白名单并刷新，再针对具体请求调整规则。请只使用可信来源的订阅和用户脚本。
 
-Windows `curl.exe` 默认使用 HTTPS 隧道，由 curl 直接验证网站证书，避免本地签发的证书缺少吊销信息导致 Schannel 连接失败。域名过滤仍然有效，HTTPS 路径和响应内容不参与过滤。按应用显式开启 curl 的 HTTPS 解密会覆盖此默认值。
+## 浏览器扩展
 
-## 上游代理与网络切换
+安装桌面端后先启动一次，完成当前用户的 Native Messaging 注册。下列路径以 `adgod.exe` 所在目录为起点。
 
-手动上游优先于自动检测。开启自动串联且没有指定手动地址时，AdGod 每 5 秒重新检查 Windows 代理设置。Windows 已指向 AdGod 时，会先检查接管前保存的上游；没有可用的系统代理时，再检查常用的本机代理端口。切换只影响新请求，已有连接不会自动迁移。
+- **Chrome / Edge**：打开 `chrome://extensions` 或 `edge://extensions`，启用开发者模式，选择“加载已解压的扩展程序”，选中 `_up_\extension\dist`（包含 `manifest.json` 的目录）。保留该目录，浏览器之后仍会读取它。
+- **Firefox**：随包提供的 `_up_\extension\adgod-firefox.xpi` 未经 Mozilla 签名。可在 `about:debugging#/runtime/this-firefox` 中临时加载该文件，重启 Firefox 后需重新加载。标准版的长期安装需要签名版本。
 
-`http://` 表示以明文 HTTP 连接代理，仍可通过 CONNECT 转发 HTTPS 网站。`https://` 表示先验证上游代理的 TLS 证书，再发送 CONNECT；使用内置的公共根证书列表。使用本地代理软件时，请按其实际监听协议填写地址。Windows 网卡或 IP 地址发生变化时，AdGod 会清理内部 DNS 缓存，避免沿用旧网络的解析结果。
+在扩展设置中检查桌面端连接状态。首次连接失败时，请完全退出浏览器再打开，确认桌面和浏览器使用同一 Windows 账户。
 
-## Windows 卸载与数据清理
+**同步与离线行为**：自动模式会在检测到桌面端接管过滤后暂停扩展的网络规则，断开后恢复本地过滤。状态刷新有延迟，可打开扩展面板主动检查。双向同步追加缺少的规则和白名单域名，保留已有规则的启用状态和备注。只在一端删除条目，另一端的副本可能在下次同步时重新加入。
 
-卸载前，请先恢复系统 DNS 和代理，在设置中卸载已安装的 AdGod 根证书，再从托盘退出程序。普通卸载会移除当前用户下指向本次安装的 Chrome、Edge、Firefox Native Messaging 注册项，保留配置、规则、统计和缓存，便于重装。
+## 代理、证书与隐私
 
-- **EXE（NSIS）**：在卸载向导中勾选删除应用数据；静默卸载时使用 `uninstall.exe /S /DELETEAPPDATA`。
-- **MSI**：使用 `msiexec /x "AdGod_1.0.0_x64_en-US.msi" DELETEAPPDATA=1`。请使用实际安装包的路径。MSI 按计算机安装，清理范围仅限执行卸载的用户。
+- **上游代理**：手动地址优先。自动串联每 5 秒检查 Windows 代理和常用本机端口，切换只影响新连接。支持 HTTP、HTTPS 和 SOCKS5；`https://` 表示连接到上游代理本身时使用 TLS。若网络要求所有请求经过上游，请检查直连回退设置。
+- **HTTPS 解密**：安装 AdGod 根 CA 并启用解密后，AdGod 能读取相应 HTTPS 请求与响应。请仅在本人有权管理的设备和网络上启用。关闭保护不会移除已信任的证书。Windows 上私钥由 DPAPI 保护，请勿分享 `certs` 目录。
+- **浏览器信任**：Chrome、Edge 通常使用 Windows 证书存储。Firefox 若不信任本机根证书，可启用 AdGod 的 Firefox 信任选项并完全重启浏览器。该选项可能修改当前用户策略或 Firefox 配置目录的 `user.js`，也可在 `about:config` 检查 `security.enterprise_roots.enabled`。
+- **兼容性**：Windows `curl.exe` 默认通过隧道直接验证站点证书，仍可按域名过滤。对证书固定或严格检查吊销信息的应用，可关闭该应用的 HTTPS 解密。
+- **本地数据**：配置、用户规则、脚本、统计数据库、证书、恢复备份和浏览器通信清单位于 `%APPDATA%\AdGod\AdGod\data\`。Native Messaging 不隔离同一用户下的其他本地进程。反馈问题前请隐去敏感网址、账户信息和个人配置。
 
-选择删除数据会清除 AdGod 配置、用户规则和脚本、统计数据库、本地 CA 文件及 WebView2 缓存。请提前备份需要保留的内容。若仍有未恢复的网络备份或本地 CA 仍受信任，清理会中止。正常更新不会触发这项清理。
+## 网络恢复与卸载
 
-## 浏览器根证书信任
+接管系统代理或 DNS 后，任务管理器中可能出现额外的 `adgod.exe --proxy-guard` 恢复进程。主进程异常退出时，它会尝试恢复仍由本次接管管理的设置。整个进程树被结束、断电或网卡不可用时，可能需要手动恢复。
 
-导入 AdGod 根证书后，Chrome 和 Edge 通常会直接使用 Windows 当前用户的根证书存储，打开浏览器即可使用 HTTPS 过滤。
+1. **退出后无法联网**：保留 `proxy_backup.json` 和 `dns_backup.json`。重新启动 AdGod，让程序尝试恢复代理；此前接管过 DNS 的用户请以管理员身份启动，在 DNS 防护页检查恢复提示。不要直接删除备份或把所有网卡重置为 DHCP。
+2. **正常退出**：从托盘退出，确认系统代理和 DNS 已恢复。正常退出会恢复网卡 DNS，下次启动需手动重新接管。
+3. **准备卸载**：先恢复代理和 DNS，关闭不再需要的 Firefox 信任设置，在 AdGod 中卸载本地根证书，再从托盘退出。浏览器内加载的扩展需单独移除。
+4. **选择是否删除数据**：普通卸载清理当前用户中指向本次安装的浏览器注册项，保留配置和缓存。彻底清理会删除当前用户的规则、脚本、统计、CA 文件和 WebView2 缓存。若仍有未恢复的网络备份或受信任的本地 CA，清理会中止。
 
-Firefox 默认不读取 Windows 根证书。开启“让 Firefox 自动信任 Windows 根证书”后，完全重启 Firefox 即可生效。
+EXE 卸载向导可勾选删除应用数据。以下命令也会**删除当前用户数据**，请先备份，并按实际安装方式二选一：
 
-AdGod 优先写入当前用户的 Firefox 企业策略：
+```powershell
+# EXE：在安装目录中执行
+.\uninstall.exe /S /DELETEAPPDATA
 
-   ```text
-   HKCU\Software\Policies\Mozilla\Firefox\Certificates
-   ImportEnterpriseRoots = 1
-   ```
+# MSI：指定当前安装版本的 MSI 文件
+msiexec /x ".\AdGod_1.1.0_x64_en-US.msi" DELETEAPPDATA=1
+```
 
-如果注册表写入被拒绝，程序会自动改写 Firefox 配置目录中的 `user.js`。不需要手动运行配套脚本；关闭设置时，AdGod 会清理自己写入的内容。
+## 开发与测试
 
-如果设置未生效，可在 Firefox 的 `about:config` 中检查 `security.enterprise_roots.enabled`，或手动导入 AdGod 导出的 `.crt` 文件。
-
-## 权限、安全与隐私
-
-- HTTPS 解密会使 AdGod 能够读取经过代理的 HTTPS 请求内容。只在信任本程序和本机运行环境时启用。
-- AdGod 根 CA 的私钥属于高敏感凭据，禁止分享给他人。Windows 上私钥使用 DPAPI 保护。
-- 用户脚本会在匹配的网页中执行。只添加来自可信来源的脚本。
-- 远程过滤规则和用户脚本只允许通过 HTTPS 下载，并限制下载内容大小。
-- 系统 DNS 接管需要管理员权限。没有可用的恢复快照时，AdGod 不会直接把网卡重置为 DHCP。
-- 系统代理恢复前会检查当前代理值。用户自行修改代理后，AdGod 会保留该修改，避免覆盖用户的新设置。
-- 浏览器扩展和桌面端通过 Native Messaging 与本地通信。该机制不能防止同一 Windows 用户下的恶意进程访问用户级资源。
-- 规则订阅、威胁库、代理上游和用户脚本可能影响网络可用性，请保留必要的白名单和恢复方式。
-
-## 系统要求
-
-运行已发布的 Windows 版本通常需要：
-
-- Windows 10 或 Windows 11 x64
-- Microsoft Edge WebView2 Runtime
-- 使用系统 DNS 接管时的管理员权限
-
-从源码构建还需要：
-
-- Node.js 18 或更高版本，建议使用 Node.js 20 LTS
-- npm
-- Rust stable
-- Visual Studio Build Tools 2022，包含 **Desktop development with C++** 和 Windows SDK
-- Python 3（仅用于 Firefox XPI 打包脚本）
-
-## 从源码运行
+桌面界面位于 `src/`（React），后端位于 `src-tauri/src/`（Rust、Tauri），扩展源码及打包工具位于 `extension/`。Windows 构建需要 Node.js 20+、npm、Rust stable、Python 3，以及 Visual Studio 2022 Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK。
 
 ```powershell
 git clone https://github.com/lhflowersbloom/AdGod.git
 cd AdGod
-npm install
-
-# 构建 Chrome/Edge 与 Firefox 扩展
+npm ci
 npm run ext:build:all
-
-# 启动桌面端开发模式
 npm run tauri dev
 ```
 
-桌面端启动时会为当前 Windows 用户注册浏览器 Native Messaging Host。浏览器首次发现注册项后，可能需要完全退出并重新启动。
-
-扩展的双向同步采用增量合并：追加缺少的用户规则和白名单域名，已有规则保留各自的启用状态和备注。仅从一端的列表删除条目后，另一端的副本可能在下次同步时重新加入。开启自动同步后，桌面端断开时扩展使用本地规则，重新连接时会尝试补同步。独立模式下可手动同步。
-
-## 构建安装包
+退出开发进程后，可运行以下检查并构建安装包：
 
 ```powershell
-npm install
-$env:CARGO_INCREMENTAL = "0"
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+powershell -NoProfile -File src-tauri/tests/dns_config.tests.ps1
+npm run ext:test:sync
+npm run ext:verify:all
 npm run tauri build
 ```
 
-桌面端打包前会自动重建两套扩展，并核对 Native Messaging 权限、扩展清单及 Firefox XPI 内的后台脚本。Firefox 本地构建的 XPI 未经 Mozilla 签名，开发测试可临时加载，正式分发需另行签名。
+打包会自动重建并检查两套扩展。安装包输出至 `src-tauri/target/release/bundle/nsis/` 和 `src-tauri/target/release/bundle/msi/`。涉及真实网卡、系统代理或证书存储的测试建议使用可回滚的虚拟机。
 
-安装包输出目录：
+## 反馈与致谢
 
-```text
-src-tauri/target/release/bundle/msi/
-src-tauri/target/release/bundle/nsis/
-```
+[提交问题](https://github.com/lhflowersbloom/AdGod/issues)时，请附上 AdGod、Windows 和浏览器版本，说明使用的过滤模式、复现步骤及关闭保护后的差异。
 
-## 检查与测试
+本项目基于 [IHaveForgetten/AdGod](https://github.com/IHaveForgetten/AdGod) 继续开发，感谢原作者的设计与实现。感谢 OpenCode、GPT-6.3 Astra 和 Antigravity 协助开发与测试。第三方依赖及规则内容遵循各自的许可与使用条款。
 
-```powershell
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo check --manifest-path src-tauri/Cargo.toml --release
-cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
-
-npm run build
-npm run ext:test:sync
-npm run ext:verify:all
-```
-
-## 数据目录
-
-Windows 当前用户的数据目录为：
-
-```text
-%APPDATA%\AdGod\AdGod\data\
-```
-
-其中可能包含：
-
-- `settings.json`：应用设置
-- `certs\`：AdGod 根证书和私钥
-- `filters\`：下载的过滤规则
-- `stats.db`：统计数据库
-- `proxy_backup.json`：系统代理恢复快照
-- `dns_backup.json`：网卡 DNS 恢复快照
-- `native-messaging-host-*.json`：浏览器 Native Messaging Host 清单
-
-备份或删除这些文件前，请先退出 AdGod，并确认自己不再需要其中的证书、设置和恢复快照。
-
-## 项目结构
-
-```text
-src/                 React 桌面端界面
-src-tauri/src/       Rust 后端、过滤引擎、代理、DNS 和 Windows 集成
-extension/src/       Chrome、Edge、Firefox MV3 扩展源码
-extension/scripts/   扩展构建、规则生成、XPI 打包和验证脚本
-```
-
-## 免责声明
-
-AdGod 按现状提供，仅供学习、研究和个人使用。使用者应自行判断其是否适合自己的设备、网络环境和数据处理需求。
-
-使用 AdGod 可能导致网页内容变化、网络连接失败、证书提示变化、代理或 DNS 配置变化，以及第三方服务对请求行为的限制。因安装、配置、规则订阅、用户脚本、HTTPS 解密、证书管理、系统代理或 DNS 接管造成的数据丢失、隐私泄露、服务中断、账号限制、设备异常或其他损失，应由使用者自行承担责任。
-
-请勿在没有授权的设备、网络或账户上进行流量拦截、HTTPS 解密或证书安装。请遵守所在地区的法律法规、网络管理规定、软件许可协议和目标网站的使用条款。
-
-## 致谢
-
-- 本项目 fork 自原作者的 [IHaveForgetten/AdGod](https://github.com/IHaveForgetten/AdGod)，感谢原作者提供项目基础、设计思路和已有实现；本仓库在此基础上继续开发和维护。
-- 感谢 [OpenCode](https://opencode.ai/) 与 GPT-6.3 Astra 协助本次代码重构、问题分析、文档整理和验证工作。
-
-第三方依赖和规则内容仍以各自项目的许可证、版权声明和使用条款为准。
-
-## 项目状态与反馈
-
-项目仍在迭代。使用前请保留必要的系统代理、DNS 和证书恢复手段，并通过 [Issues](https://github.com/lhflowersbloom/AdGod/issues) 反馈可复现的问题。
+AdGod 按现状提供，供学习、研究和个人使用。代理、DNS、证书及脚本可能影响联网、隐私和网站功能。请遵守当地法律、网络管理规定和服务条款，仅在获得授权的范围内使用，并自行承担配置及使用风险。

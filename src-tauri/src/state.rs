@@ -182,7 +182,8 @@ impl AppState {
         let bundled_chrome = exe_dir.join("extensions").join("chrome");
         let bundled_firefox = exe_dir.join("extensions").join("adgod-firefox.xpi");
 
-        let mut search_roots = vec![exe_dir.clone()];
+        // Tauri places resources from ../extension under _up_/extension.
+        let mut search_roots = vec![exe_dir.join("_up_"), exe_dir.clone()];
         let mut cur = exe_dir.as_path();
         for _ in 0..5 {
             if let Some(parent) = cur.parent() {

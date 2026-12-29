@@ -410,7 +410,7 @@ export const zhCN = {
     resetProxyDesc: "如果异常断电或网络软件冲突导致代理异常，可一键清除 Windows 系统代理并恢复直连。",
     dataDir: "配置数据目录",
     aboutTitle: "AdGod Windows 桌面端",
-    aboutVersion: "版本 1.0.0 · 基于 Tauri、Rust、React 构建",
+    aboutVersion: "版本 1.1.0 · 基于 Tauri、Rust、React 构建",
   },
 };
 

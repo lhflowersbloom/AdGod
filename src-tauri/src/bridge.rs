@@ -514,7 +514,7 @@ fn record_client_heartbeat(state: &AppState, app: &Option<AppHandle>, headers: &
         .get(1)
         .copied()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("1.0.0")
+        .unwrap_or("unknown")
         .trim()
         .to_string();
     let client_id = parts

@@ -53,9 +53,9 @@ function detectBrowserTag(): "chrome" | "edge" | "firefox" {
 
 function getExtensionVersion(): string {
   try {
-    return chrome.runtime.getManifest().version || "1.0.0";
+    return chrome.runtime.getManifest().version || "unknown";
   } catch {
-    return "1.0.0";
+    return "unknown";
   }
 }
 
