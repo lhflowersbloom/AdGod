@@ -28,6 +28,10 @@ AdGod 是一个面向 Windows 的桌面广告拦截与隐私防护工具，使�
 
 关闭 AdGod 的保护功能后，已经安装的根证书不会自动删除。需要时请在设置中单独卸载 AdGod 根 CA。
 
+Windows 接管系统代理时会启动一个额外的 `adgod.exe --proxy-guard` 进程。主进程异常退出后，它会尝试恢复接管前的代理，并保留外部修改。若同时结束整个进程树或系统断电，恢复可能要等到下次启动。请勿手动删除 `proxy_backup.json`。
+
+Windows `curl.exe` 默认使用 HTTPS 隧道，由 curl 直接验证网站证书，避免本地签发的证书缺少吊销信息导致 Schannel 连接失败。域名过滤仍然有效，HTTPS 路径和响应内容不参与过滤。按应用显式开启 curl 的 HTTPS 解密会覆盖此默认值。
+
 ## Windows 卸载与数据清理
 
 卸载前，请先恢复系统 DNS 和代理，在设置中卸载已安装的 AdGod 根证书，再从托盘退出程序。普通卸载会移除当前用户下指向本次安装的 Chrome、Edge、Firefox Native Messaging 注册项，保留配置、规则、统计和缓存，便于重装。

@@ -416,7 +416,13 @@ impl ProxyServer {
         let protection_on = cfg.protection_enabled && filter_traffic;
         let (company, category) = lookup_company_owned(&target_host);
 
+        // A non-elevated proxy may not be able to identify an elevated curl.
+        // Only use the CONNECT hint for unknown clients, never to grant access
+        // or to override an identified application's filtering policy.
+        let unknown_curl = proc_info.exe_name == "Unknown App"
+            && is_curl_agent(req.headers());
         let should_mitm = protection_on
+            && !unknown_curl
             && filter_https
             && target_port == 443
             && self.ca.is_installed()
@@ -707,6 +713,16 @@ fn is_websocket_upgrade<B>(req: &Request<B>) -> bool {
             .unwrap_or(false)
 }
 
+fn is_curl_agent(headers: &hyper::HeaderMap) -> bool {
+    headers.get(hyper::header::USER_AGENT)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|ua| ua.strip_prefix("curl/"))
+        .is_some_and(|version| {
+            let parts: Vec<_> = version.split('.').collect();
+            parts.len() == 3 && parts.iter().all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
 fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     if let Some(rest) = authority.strip_prefix('[') {
         if let Some((host, after)) = rest.split_once(']') {
@@ -727,6 +743,15 @@ fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn curl_hint_only_matches_standard_version() {
+        let mut headers = hyper::HeaderMap::new();
+        assert!(!super::is_curl_agent(&headers));
+        for (ua, expected) in [("curl/8.22.0", true), ("curl/", false), ("browser curl/8.22.0", false), ("curl/1..2", false)] {
+            headers.insert(hyper::header::USER_AGENT, ua.parse().unwrap());
+            assert_eq!(super::is_curl_agent(&headers), expected);
+        }
+    }
     use super::*;
     use crate::config::models::AppSettings;
     use crate::dns::server::DnsService;

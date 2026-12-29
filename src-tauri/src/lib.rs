@@ -50,6 +50,11 @@ pub fn show_main_window(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--proxy-guard")) {
+        win_proxy::run_guard();
+        return;
+    }
+    #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--uninstall-cleanup")) {
         let purge = std::env::args_os().nth(2).is_some_and(|arg| arg == "--purge");
         if let Err(err) = system::uninstall::cleanup(purge) {
@@ -79,17 +84,6 @@ pub fn run() {
         }
     };
 
-    // Recover from any abnormal exit that left Windows system proxy set
-    win_proxy::recover_stale_proxy_on_startup(&app_state.data_dir);
-
-    // Install panic hook to restore Windows system proxy on crash
-    let panic_data_dir = app_state.data_dir.clone();
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = win_proxy::restore_system_proxy(&panic_data_dir);
-        default_hook(info);
-    }));
-
     let state_for_setup = app_state.clone();
     let state_for_exit = app_state.clone();
 
@@ -105,6 +99,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(move |app| {
+            // Only the primary instance may recover a previous session.
+            win_proxy::recover_stale_proxy_on_startup(&state_for_setup.data_dir);
             native_bridge::register_native_host(&state_for_setup.data_dir);
             // 1. Setup Windows 11 Mica & DWM rounded corners
             if let Some(win) = app.get_webview_window("main") {
@@ -254,11 +250,13 @@ pub fn run() {
                 {
                     Ok(()) => {
                         if cfg.protection_enabled && cfg.network.manage_system_proxy {
-                            let _ = win_proxy::enable_system_proxy(
+                            if let Err(err) = win_proxy::enable_system_proxy(
                                 &startup_state.data_dir,
                                 &cfg.network.proxy_host,
                                 cfg.network.proxy_port,
-                            );
+                            ) {
+                                tracing::error!("System proxy takeover failed: {err}");
+                            }
                         }
                     }
                     Err(err) => {

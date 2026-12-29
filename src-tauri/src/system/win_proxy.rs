@@ -10,6 +10,8 @@ pub struct ProxyBackup {
     pub proxy_override: Option<String>,
     #[serde(default)]
     pub adgod_target: Option<String>,
+    #[serde(default)]
+    owner: Option<uuid::Uuid>,
 }
 
 const DEFAULT_OVERRIDE: &str =
@@ -47,6 +49,7 @@ mod imp {
             proxy_server,
             proxy_override,
             adgod_target: None,
+            owner: None,
         })
     }
 
@@ -58,17 +61,24 @@ mod imp {
         key.set_value("ProxyEnable", &enable)
             .map_err(|e| e.to_string())?;
         if let Some(s) = server {
-            let _ = key.set_value("ProxyServer", &s);
+            key.set_value("ProxyServer", &s).map_err(|e| e.to_string())?;
         } else {
-            let _ = key.delete_value("ProxyServer");
+            delete_if_present(&key, "ProxyServer")?;
         }
         if let Some(o) = bypass {
-            let _ = key.set_value("ProxyOverride", &o);
+            key.set_value("ProxyOverride", &o).map_err(|e| e.to_string())?;
         } else {
-            let _ = key.delete_value("ProxyOverride");
+            delete_if_present(&key, "ProxyOverride")?;
         }
         notify_wininet();
         Ok(())
+    }
+
+    fn delete_if_present(key: &RegKey, name: &str) -> Result<(), String> {
+        match key.delete_value(name) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
     }
 
     pub fn is_pointing_to_local(backup: &ProxyBackup, host: &str, port: u16) -> bool {
@@ -137,26 +147,16 @@ fn merge_overrides(existing: Option<&str>) -> String {
     parts.join(";")
 }
 
+#[cfg(windows)]
+#[path = "proxy_guard.rs"]
+mod guard;
+#[cfg(windows)]
+pub use guard::run_guard;
+
 pub fn enable_system_proxy(data_dir: &Path, host: &str, port: u16) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let backup_path = data_dir.join("proxy_backup.json");
-        let current = imp::read_current()?;
-        if !imp::is_pointing_to_local(&current, host, port) && !backup_path.exists() {
-            let mut backup = current.clone();
-            backup.adgod_target = Some(format!("{host}:{port}"));
-            let json = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
-            let _ = fs::write(&backup_path, json);
-        }
-        let existing_override = fs::read_to_string(&backup_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<ProxyBackup>(&raw).ok())
-            .and_then(|b| b.proxy_override)
-            .or(current.proxy_override);
-        let merged = merge_overrides(existing_override.as_deref());
-        let target = format!("{host}:{port}");
-        imp::write_proxy(1, Some(&target), Some(&merged))?;
-        Ok(())
+        guard::enable(data_dir, host, port)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -197,34 +197,7 @@ pub fn detect_external_system_proxy(data_dir: &Path, self_host: &str, self_port:
 pub fn restore_system_proxy(data_dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let backup_path = data_dir.join("proxy_backup.json");
-        if let Ok(raw) = fs::read_to_string(&backup_path) {
-            if let Ok(backup) = serde_json::from_str::<ProxyBackup>(&raw) {
-                if let Ok(current) = imp::read_current() {
-                    if backup
-                        .adgod_target
-                        .as_deref()
-                        .map(|target| {
-                            current.proxy_enable == 1
-                                && current.proxy_server.as_deref() == Some(target)
-                        })
-                        != Some(true)
-                    {
-                        tracing::warn!("Windows proxy changed outside AdGod; preserving current settings");
-                        let _ = fs::remove_file(&backup_path);
-                        return Ok(());
-                    }
-                }
-                imp::write_proxy(
-                    backup.proxy_enable,
-                    backup.proxy_server.as_deref(),
-                    backup.proxy_override.as_deref(),
-                )?;
-                let _ = fs::remove_file(&backup_path);
-                return Ok(());
-            }
-        }
-        Ok(())
+        guard::restore(data_dir, None)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -236,9 +209,9 @@ pub fn restore_system_proxy(data_dir: &Path) -> Result<(), String> {
 pub fn force_reset_system_proxy(data_dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let backup_path = data_dir.join("proxy_backup.json");
-        let _ = fs::remove_file(&backup_path);
+        let _lock = guard::lock(data_dir)?;
         imp::write_proxy(0, None, None)?;
+        let _ = fs::remove_file(data_dir.join("proxy_backup.json"));
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]

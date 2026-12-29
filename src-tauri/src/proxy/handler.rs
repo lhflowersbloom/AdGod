@@ -291,7 +291,9 @@ impl ProxyContext {
             return (app.filter_traffic, app.filter_https);
         }
         let lower = proc_info.exe_name.trim().to_ascii_lowercase();
-        if !lower.is_empty() && self.auto_bypass_https_apps.contains(&lower) {
+        // Schannel curl requires revocation information unavailable for local
+        // leaf certificates. Keep its end-to-end TLS and domain filtering.
+        if lower == "curl.exe" || self.auto_bypass_https_apps.contains(&lower) {
             return (true, false);
         }
         if cfg.network.https_browsers_only {
@@ -325,7 +327,7 @@ impl ProxyContext {
                     .unwrap_or(&proc_info.exe_name)
                     .to_string(),
                 filter_traffic: true,
-                filter_https: true,
+                filter_https: !proc_info.exe_name.eq_ignore_ascii_case("curl.exe"),
                 last_seen_ms: now,
                 requests_count: 1,
                 blocked_count: if blocked { 1 } else { 0 },
@@ -1108,6 +1110,18 @@ mod tests {
             }),
             (true, false)
         );
+
+        let curl = ProcessInfo { exe_name: "CURL.EXE".into(), exe_path: String::new() };
+        assert_eq!(ctx.app_filtering_flags(&curl), (true, false));
+        ctx.settings.write().unwrap().network.https_browsers_only = false;
+        assert_eq!(ctx.app_filtering_flags(&curl), (true, false));
+        ctx.record_app_seen(&curl, false);
+        let mut explicit = ctx.discovered_apps.get("curl.exe").unwrap().value().clone();
+        assert!(!explicit.filter_https);
+        explicit.filter_https = true;
+        ctx.settings.write().unwrap().apps.push(explicit);
+        assert_eq!(ctx.app_filtering_flags(&curl), (true, true));
+        ctx.settings.write().unwrap().network.https_browsers_only = true;
 
         // LAN, routers, banks, payment & system domains excluded
         assert!(ctx.should_exclude_https("192.168.1.1"));
