@@ -576,7 +576,7 @@ pub fn uninstall_root_ca(state: State<'_, AppState>) -> Result<CertStatus, Strin
 #[tauri::command]
 pub fn regenerate_root_ca(state: State<'_, AppState>) -> Result<CertStatus, String> {
     let old_der = state.ca.cert_der();
-    let _ = win_cert::uninstall_ca_cert(&old_der);
+    win_cert::uninstall_ca_cert(&old_der)?;
     let _ = state.ca.regenerate()?;
     state.proxy_ctx.pinned_bypass_hosts.clear();
     Ok(state.ca.status())
@@ -597,22 +597,44 @@ pub async fn update_network_settings(
 ) -> Result<DashboardSnapshot, String> {
     let prev = state.snapshot_settings().network;
     let mut cfg = state.snapshot_settings();
-    cfg.network = network;
-    let saved = state.save_and_sync(cfg)?;
-
-    if prev.proxy_port != saved.network.proxy_port || prev.proxy_host != saved.network.proxy_host {
-        state
-            .proxy
-            .ensure_started(saved.network.proxy_host.clone(), saved.network.proxy_port)
-            .await?;
-        if saved.protection_enabled && saved.network.manage_system_proxy {
-            win_proxy::enable_system_proxy(
-                &state.data_dir,
-                &saved.network.proxy_host,
-                saved.network.proxy_port,
-            )?;
+    let moved = prev.proxy_port != network.proxy_port || prev.proxy_host != network.proxy_host;
+    if moved {
+        if !cfg.outbound_proxy.manual_proxy.trim().is_empty()
+            && OutboundTarget::parse_uri(&cfg.outbound_proxy.manual_proxy)?
+                .is_self_loop(&network.proxy_host, network.proxy_port)
+        {
+            return Err("监听地址与手动上游代理冲突".into());
         }
+        state.proxy.ensure_started(network.proxy_host.clone(), network.proxy_port).await?;
     }
+    let manage_changed = prev.manage_system_proxy != network.manage_system_proxy;
+    cfg.network = network;
+    let apply = || -> Result<AppSettings, String> {
+        if moved || manage_changed {
+            if cfg.protection_enabled && cfg.network.manage_system_proxy {
+                win_proxy::enable_system_proxy(&state.data_dir, &cfg.network.proxy_host, cfg.network.proxy_port)?;
+            } else if prev.manage_system_proxy {
+                win_proxy::restore_system_proxy(&state.data_dir)?;
+            }
+        }
+        state.save_and_sync(cfg)
+    };
+    let saved = match apply() {
+        Ok(saved) => saved,
+        Err(err) => {
+            if moved {
+                state.proxy.ensure_started(prev.proxy_host.clone(), prev.proxy_port).await?;
+            }
+            if moved || manage_changed {
+                if prev.manage_system_proxy && state.snapshot_settings().protection_enabled {
+                    win_proxy::enable_system_proxy(&state.data_dir, &prev.proxy_host, prev.proxy_port)?;
+                } else {
+                    win_proxy::restore_system_proxy(&state.data_dir)?;
+                }
+            }
+            return Err(err);
+        }
+    };
     if prev.bridge_port != saved.network.bridge_port {
         state
             .bridge

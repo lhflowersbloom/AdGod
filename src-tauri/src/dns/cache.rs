@@ -19,6 +19,7 @@ struct CachedEntry {
 }
 
 struct CacheInner {
+    generation: u64,
     map: LruCache<(String, u16), CachedEntry>,
     hits: u64,
     misses: u64,
@@ -34,6 +35,7 @@ impl DnsCache {
         let cap = NonZeroUsize::new(capacity.max(64)).unwrap();
         Self {
             inner: Arc::new(Mutex::new(CacheInner {
+                generation: 0,
                 map: LruCache::new(cap),
                 hits: 0,
                 misses: 0,
@@ -60,10 +62,27 @@ impl DnsCache {
         None
     }
 
-    pub fn insert(&self, domain: &str, qtype: u16, wire_bytes: Vec<u8>, ttl_secs: u32) {
+    pub fn generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .map(|inner| inner.generation)
+            .unwrap_or_default()
+    }
+
+    pub fn insert(
+        &self,
+        generation: u64,
+        domain: &str,
+        qtype: u16,
+        wire_bytes: Vec<u8>,
+        ttl_secs: u32,
+    ) {
         let clamped_ttl = ttl_secs.clamp(15, 3600);
         let key = (domain.to_ascii_lowercase(), qtype);
         if let Ok(mut inner) = self.inner.lock() {
+            if inner.generation != generation {
+                return;
+            }
             inner.map.put(
                 key,
                 CachedEntry {
@@ -100,6 +119,7 @@ impl DnsCache {
     pub fn clear(&self) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.map.clear();
+            inner.generation = inner.generation.wrapping_add(1);
             inner.hits = 0;
             inner.misses = 0;
         }

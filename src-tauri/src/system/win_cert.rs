@@ -6,7 +6,7 @@ mod imp {
     use windows::core::w;
     use windows::Win32::Security::Cryptography::{
         CertAddEncodedCertificateToStore, CertCloseStore, CertDeleteCertificateFromStore,
-        CertDuplicateCertificateContext, CertEnumCertificatesInStore, CertFreeCertificateContext,
+        CertEnumCertificatesInStore, CertFreeCertificateContext,
         CertOpenStore, CERT_OPEN_STORE_FLAGS, CERT_STORE_ADD_REPLACE_EXISTING,
         CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_CURRENT_USER_ID,
         CERT_SYSTEM_STORE_LOCATION_SHIFT, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
@@ -76,7 +76,7 @@ mod imp {
 
     pub fn uninstall_ca_cert(der: &[u8]) -> Result<(), String> {
         let store = open_current_user_root()?;
-        let mut removed = false;
+        let mut result = Ok(());
         unsafe {
             let mut prev = std::ptr::null();
             loop {
@@ -89,23 +89,20 @@ mod imp {
                     (*ctx).cbCertEncoded as usize,
                 );
                 if slice == der {
-                    let dup = CertDuplicateCertificateContext(Some(ctx));
-                    if !dup.is_null() {
-                        let _ = CertDeleteCertificateFromStore(dup);
-                        removed = true;
-                    }
-                    prev = ctx;
-                    continue;
+                    // The delete API consumes the context even on failure.
+                    result = CertDeleteCertificateFromStore(ctx)
+                        .map_err(|e| format!("未能卸载 AdGod 根证书：{e}"));
+                    break;
                 }
                 prev = ctx;
             }
             let _ = CertCloseStore(Some(store), 0);
         }
-        if removed {
-            Ok(())
-        } else {
-            Ok(())
+        result?;
+        if is_ca_installed(der) {
+            return Err("AdGod 根证书仍受信任，请检查系统或组织证书策略。".into());
         }
+        Ok(())
     }
     const FIREFOX_POLICY_PATH: &str = r"Software\Policies\Mozilla\Firefox\Certificates";
     const FIREFOX_USER_JS_MARKER: &str = "// AdGod: security.enterprise_roots.enabled";

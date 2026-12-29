@@ -54,15 +54,23 @@ impl DnsService {
     }
 
     pub fn sync_settings(&self, settings: &AppSettings, data_dir: &Path) {
-        if let Ok(mut guard) = self.settings.write() {
-            *guard = settings.clone();
-        }
+        self.update_settings_only(settings);
         self.filter.reload(&settings.dns, data_dir);
+        self.clear_cache();
     }
 
     pub fn update_settings_only(&self, settings: &AppSettings) {
         if let Ok(mut guard) = self.settings.write() {
+            let changed = guard.dns.selected_server_id != settings.dns.selected_server_id
+                || guard.dns.servers != settings.dns.servers
+                || guard.dns.cache_enabled != settings.dns.cache_enabled
+                || guard.dns.enabled != settings.dns.enabled
+                || guard.dns.system_dns_port53 != settings.dns.system_dns_port53
+                || guard.dns.blocking_mode != settings.dns.blocking_mode
+                || crate::proxy::outbound::active_internal_proxy_url(&guard)
+                    != crate::proxy::outbound::active_internal_proxy_url(settings);
             *guard = settings.clone();
+            if changed { self.clear_cache(); }
         }
     }
 
@@ -250,6 +258,7 @@ impl DnsService {
         let qtype_u16: u16 = qtype.into();
         let (company, category) = lookup_company_owned(&domain);
 
+        let generation = self.cache.generation();
         let (server, mode, cache_enabled, active, proxy_url) = self.current_server()?;
 
         if active {
@@ -318,7 +327,7 @@ impl DnsService {
                         .and_then(|m| m.answers().iter().map(|r| r.ttl()).min())
                         .unwrap_or(60);
                     self.cache
-                        .insert(&domain, qtype_u16, resp_wire.clone(), ttl);
+                        .insert(generation, &domain, qtype_u16, resp_wire.clone(), ttl);
                 }
                 let dur = start.elapsed().as_millis() as u64;
                 self.log_bus.push(FilterLogEvent::new(
@@ -371,6 +380,7 @@ impl DnsService {
                 Ok(ips)
             };
         }
+        let generation = self.cache.generation();
         if let Some((server, _, cache_enabled, active, proxy_url)) = self.current_server() {
             if active {
                 if let Ok(query) = build_a_query(host, 0x4242) {
@@ -391,7 +401,7 @@ impl DnsService {
                                     .and_then(|m| m.answers().iter().map(|r| r.ttl()).min())
                                     .unwrap_or(60);
                                 self.cache
-                                    .insert(host, RecordType::A.into(), w.clone(), ttl);
+                                    .insert(generation, host, RecordType::A.into(), w.clone(), ttl);
                             }
                             fresh
                         }
@@ -504,12 +514,16 @@ mod tests {
         assert_eq!(nx_msg.response_code(), ResponseCode::NXDomain);
 
         let cache = DnsCache::new(64);
-        cache.insert("example.com", RecordType::A.into(), zero_bytes, 60);
+        let generation = cache.generation();
+        cache.insert(generation, "example.com", RecordType::A.into(), zero_bytes.clone(), 60);
         let hit = cache
             .get("example.com", RecordType::A.into(), 0x1122)
             .unwrap();
         let hit_msg = Message::from_vec(&hit).unwrap();
         assert_eq!(hit_msg.id(), 0x1122);
         assert_eq!(cache.stats().hits, 1);
+        cache.clear();
+        cache.insert(generation, "example.com", RecordType::A.into(), zero_bytes, 60);
+        assert_eq!(cache.stats().entries, 0, "discard late replies after network change");
     }
 }

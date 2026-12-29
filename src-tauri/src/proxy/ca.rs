@@ -145,11 +145,11 @@ impl CertificateAuthority {
         let key_pem = key_pair.serialize_pem();
         let cert_der = cert.der().to_vec();
 
-        fs::write(cert_path, &cert_pem).map_err(|e| e.to_string())?;
         #[cfg(target_os = "windows")]
         let key_bytes = protect_private_key(key_pem.as_bytes())?;
         #[cfg(not(target_os = "windows"))]
         let key_bytes = key_pem.as_bytes().to_vec();
+        fs::write(cert_path, &cert_pem).map_err(|e| e.to_string())?;
         fs::write(key_path, key_bytes).map_err(|e| e.to_string())?;
 
         Ok(CaMaterial {
@@ -236,13 +236,12 @@ impl CertificateAuthority {
     }
 
     pub fn regenerate(&self) -> Result<Vec<u8>, String> {
+        let mut material = self.material.lock().map_err(|_| "CA mutex poisoned")?;
         let cert_path = Path::new(self.cert_path.as_str());
         let key_path = Path::new(self.key_path.as_str());
         let new_mat = Self::generate_and_save(cert_path, key_path)?;
         let der = new_mat.cert_der.clone();
-        if let Ok(mut guard) = self.material.lock() {
-            *guard = new_mat;
-        }
+        *material = new_mat;
         if let Ok(mut cache) = self.leaf_cache.lock() {
             cache.clear();
         }
@@ -337,6 +336,12 @@ impl CertificateAuthority {
             )
         };
 
+        // Regeneration takes these locks in the same order. Discard a leaf
+        // signed just before a concurrent rotation instead of caching it.
+        let current = self.material.lock().map_err(|_| "CA mutex poisoned")?;
+        if current.cert_der != ca_der {
+            return Err("CA changed during signing; retry the connection".into());
+        }
         let cert_chain = vec![CertificateDer::from(leaf_der), CertificateDer::from(ca_der)];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_der));
         let mut cfg = ServerConfig::builder()
@@ -379,6 +384,23 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn regeneration_discards_cached_leaves_and_old_trust() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = std::env::temp_dir().join(format!("adgod_ca_rotate_{}", Uuid::new_v4()));
+        let ca = CertificateAuthority::load_or_create(&tmp).unwrap();
+        let original = ca.cert_der();
+        let before = ca.server_config_for_host("example.test").unwrap();
+        ca.set_installed_for_test(true);
+        let new_der = ca.regenerate().unwrap();
+        assert_ne!(new_der, original);
+        assert!(!ca.is_installed());
+        let after = ca.server_config_for_host("example.test").unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(CertificateAuthority::load_or_create(&tmp).unwrap().cert_der(), new_der);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[tokio::test]
     async fn reloaded_ca_signs_leaf_trusted_by_original_root_der() {

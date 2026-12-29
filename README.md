@@ -34,6 +34,12 @@ Windows 接管系统代理时会启动一个额外的 `adgod.exe --proxy-guard` 
 
 Windows `curl.exe` 默认使用 HTTPS 隧道，由 curl 直接验证网站证书，避免本地签发的证书缺少吊销信息导致 Schannel 连接失败。域名过滤仍然有效，HTTPS 路径和响应内容不参与过滤。按应用显式开启 curl 的 HTTPS 解密会覆盖此默认值。
 
+## 上游代理与网络切换
+
+手动上游优先于自动检测。开启自动串联且没有指定手动地址时，AdGod 每 5 秒重新检查 Windows 代理设置。Windows 已指向 AdGod 时，会先检查接管前保存的上游；没有可用的系统代理时，再检查常用的本机代理端口。切换只影响新请求，已有连接不会自动迁移。
+
+`http://` 表示以明文 HTTP 连接代理，仍可通过 CONNECT 转发 HTTPS 网站。`https://` 表示先验证上游代理的 TLS 证书，再发送 CONNECT；使用内置的公共根证书列表。使用本地代理软件时，请按其实际监听协议填写地址。Windows 网卡或 IP 地址发生变化时，AdGod 会清理内部 DNS 缓存，避免沿用旧网络的解析结果。
+
 ## Windows 卸载与数据清理
 
 卸载前，请先恢复系统 DNS 和代理，在设置中卸载已安装的 AdGod 根证书，再从托盘退出程序。普通卸载会移除当前用户下指向本次安装的 Chrome、Edge、Firefox Native Messaging 注册项，保留配置、规则、统计和缓存，便于重装。

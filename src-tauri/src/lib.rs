@@ -87,6 +87,8 @@ pub fn run() {
     let state_for_setup = app_state.clone();
     let state_for_exit = app_state.clone();
 
+    #[cfg(windows)]
+    let _network_watcher = system::network_change::Watcher::new();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
@@ -284,17 +286,19 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(5)).await;
+                    #[cfg(windows)]
+                    if system::network_change::take_change() {
+                        watch_state.dns.clear_cache();
+                        watch_state.proxy_ctx.rebuild_upstream_proxy(&watch_state.snapshot_settings());
+                        let _ = app_watch.emit("settings-synced", true);
+                    }
                     let cfg = watch_state.snapshot_settings();
                     if !cfg.outbound_proxy.auto_chain
                         || !cfg.outbound_proxy.manual_proxy.trim().is_empty()
                     {
                         continue;
                     }
-                    if let Some(ref cur) = cfg.outbound_proxy.auto_detected_proxy {
-                        if proxy::outbound::is_proxy_uri_listening(cur).await {
-                            continue;
-                        }
-                    }
+                    // Windows may select another proxy while the old one remains online.
                     let next = proxy::outbound::detect_running_local_proxy(
                         &watch_state.data_dir,
                         &cfg.network.proxy_host,

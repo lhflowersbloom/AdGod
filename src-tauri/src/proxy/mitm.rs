@@ -80,7 +80,8 @@ impl ProxyServer {
             }
         }
 
-        if let Some(prev) = slot.take() {
+        if slot.as_ref().is_some_and(|cur| cur.addr == addr) {
+            let prev = slot.take().unwrap();
             prev.cancel.cancel();
             let _ = tokio::time::timeout(Duration::from_secs(2), prev.handle).await;
         }
@@ -108,6 +109,10 @@ impl ProxyServer {
             )
         })?;
 
+        // Keep the live endpoint until the replacement has bound successfully.
+        if let Some(prev) = slot.take() {
+            prev.cancel.cancel();
+        }
         let token = CancellationToken::new();
         if let Ok(mut guard) = self.stop_token.write() {
             *guard = token.clone();
@@ -1091,6 +1096,9 @@ mod tests {
             .ensure_started("127.0.0.1".into(), proxy_port)
             .await
             .unwrap();
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(server.ensure_started("127.0.0.1".into(), occupied.local_addr().unwrap().port()).await.is_err());
+        // The following traffic still has to succeed on the original port.
 
         let client = reqwest::Client::builder()
             .no_gzip()

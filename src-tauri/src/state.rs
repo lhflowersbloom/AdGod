@@ -61,13 +61,11 @@ impl AppState {
         settings.browsing_security.threat_count = browsing_security.threat_count();
 
         // Detect existing external Windows proxy (e.g. Clash/mihomo on 127.0.0.1:7890) for zero-conflict chaining
-        if let Some(ext_proxy) = crate::system::win_proxy::detect_external_system_proxy(
+        settings.outbound_proxy.auto_detected_proxy = crate::system::win_proxy::detect_external_system_proxy(
             &data_dir,
             &settings.network.proxy_host,
             settings.network.proxy_port,
-        ) {
-            settings.outbound_proxy.auto_detected_proxy = Some(ext_proxy);
-        }
+        );
 
         // Compile only fast built-in rules synchronously so window launches instantly;
         // downloaded third-party filter lists load asynchronously right after setup.
@@ -144,6 +142,9 @@ impl AppState {
     pub fn update_detected_proxy_runtime(&self, next: Option<String>) -> bool {
         let mut changed = false;
         let updated_cfg = if let Ok(mut guard) = self.settings.write() {
+            if !guard.outbound_proxy.auto_chain || !guard.outbound_proxy.manual_proxy.trim().is_empty() {
+                return false;
+            }
             if guard.outbound_proxy.auto_detected_proxy != next {
                 guard.outbound_proxy.auto_detected_proxy = next;
                 changed = true;
@@ -155,6 +156,7 @@ impl AppState {
         if changed {
             if let Some(cfg) = updated_cfg {
                 self.proxy_ctx.rebuild_upstream_proxy(&cfg);
+                self.dns.update_settings_only(&cfg);
             }
         }
         changed

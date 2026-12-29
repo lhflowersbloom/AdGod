@@ -259,7 +259,7 @@ impl Default for DnsBlockingMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DnsServerPreset {
     pub id: String,

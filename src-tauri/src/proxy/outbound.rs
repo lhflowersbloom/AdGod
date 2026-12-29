@@ -3,9 +3,13 @@ use base64::Engine as _;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::Url;
+
+pub trait Tunnel: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Tunnel for T {}
+type TunnelStream = Box<dyn Tunnel>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundTarget {
@@ -41,6 +45,8 @@ impl OutboundTarget {
             .filter(|h| !h.is_empty())
             .ok_or_else(|| "缺少代理主机名".to_string())?;
         let port = parsed.port().unwrap_or(match protocol {
+            // url::Url normalizes an explicit :80 to None.
+            OutboundProtocol::Http if trimmed.contains("://") || trimmed.ends_with(":80") => 80,
             OutboundProtocol::Http => 8080,
             OutboundProtocol::Https => 443,
             OutboundProtocol::Socks5 => 1080,
@@ -56,7 +62,14 @@ impl OutboundTarget {
             OutboundProtocol::Https => "https",
             OutboundProtocol::Socks5 => "socks5",
         };
-        let label = format!("{scheme}://{host}:{port}");
+        if port == 0 {
+            return Err("代理端口不能为 0".into());
+        }
+        let label = if host.contains(':') {
+            format!("{scheme}://[{host}]:{port}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        };
         Ok(Self {
             protocol,
             host,
@@ -80,7 +93,9 @@ impl OutboundTarget {
             self.host.clone()
         };
         match (&self.username, &self.password) {
-            (Some(u), Some(p)) if !u.is_empty() => format!("{scheme}://{u}:{p}@{host_fmt}:{}", self.port),
+            (Some(u), Some(p)) if !u.is_empty() => {
+                format!("{scheme}://{u}:{p}@{host_fmt}:{}", self.port)
+            }
             (Some(u), None) if !u.is_empty() => format!("{scheme}://{u}@{host_fmt}:{}", self.port),
             _ => format!("{scheme}://{host_fmt}:{}", self.port),
         }
@@ -90,12 +105,13 @@ impl OutboundTarget {
         if self.port != self_port {
             return false;
         }
-        let h = self.host.to_ascii_lowercase();
-        h == "127.0.0.1"
-            || h == "localhost"
-            || h == "::1"
-            || h == "0.0.0.0"
-            || h.eq_ignore_ascii_case(self_host)
+        let h = self.host.trim_end_matches('.');
+        h.eq_ignore_ascii_case("localhost")
+            || h.eq_ignore_ascii_case(self_host.trim_matches(['[', ']']))
+            || h.parse::<IpAddr>().is_ok_and(|ip| {
+                let ip = ip.to_canonical();
+                ip.is_loopback() || ip.is_unspecified()
+            })
     }
 }
 
@@ -109,12 +125,9 @@ pub fn is_lan_or_loopback(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = clean.parse::<IpAddr>() {
-        return match ip {
+        return match ip.to_canonical() {
             IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
             }
             IpAddr::V6(v6) => {
                 v6.is_loopback()
@@ -224,7 +237,9 @@ pub async fn detect_running_local_proxy(
     .flatten();
 
     if let Some(found) = ext {
-        if is_proxy_uri_listening(&found).await {
+        if OutboundTarget::parse_uri(&found).is_ok_and(|t| !t.is_self_loop(self_host, self_port))
+            && is_proxy_uri_listening(&found).await
+        {
             return Some(found);
         }
     }
@@ -235,7 +250,7 @@ pub async fn connect_tcp_for_host(
     host: &str,
     port: u16,
     settings: &AppSettings,
-) -> Result<(TcpStream, bool), String> {
+) -> Result<(TunnelStream, bool), String> {
     if should_use_proxy(host, settings) {
         if let Some(target) = resolve_active_target(settings) {
             let res = tokio::time::timeout(
@@ -271,19 +286,21 @@ pub async fn connect_tcp_for_host(
         .await
         .map_err(|_| format!("直连超时: {host}:{port}"))?
         .map_err(|e| format!("直连失败 {host}:{port}: {e}"))?;
-    Ok((stream, false))
+    Ok((Box::new(stream), false))
 }
 
 async fn connect_via_outbound(
     target: &OutboundTarget,
     host: &str,
     port: u16,
-) -> Result<TcpStream, String> {
+) -> Result<TunnelStream, String> {
     match target.protocol {
         OutboundProtocol::Http | OutboundProtocol::Https => {
             connect_via_http_proxy(target, host, port).await
         }
-        OutboundProtocol::Socks5 => connect_via_socks5_proxy(target, host, port).await,
+        OutboundProtocol::Socks5 => Ok(Box::new(
+            connect_via_socks5_proxy(target, host, port).await?,
+        )),
     }
 }
 
@@ -291,10 +308,49 @@ async fn connect_via_http_proxy(
     target: &OutboundTarget,
     host: &str,
     port: u16,
-) -> Result<TcpStream, String> {
-    let mut stream = TcpStream::connect((target.host.as_str(), target.port))
+) -> Result<TunnelStream, String> {
+    let stream = TcpStream::connect((target.host.as_str(), target.port))
         .await
         .map_err(|e| format!("连接 HTTP 代理失败: {e}"))?;
+    let stream: TunnelStream = if target.protocol == OutboundProtocol::Https {
+        use rustls::{ClientConfig, RootCertStore};
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = ClientConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .ok_or("TLS provider not initialized")?,
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        tls_proxy_stream(stream, &target.host, config).await?
+    } else {
+        Box::new(stream)
+    };
+    send_connect(stream, target, host, port).await
+}
+
+async fn tls_proxy_stream(
+    tcp: TcpStream,
+    host: &str,
+    config: rustls::ClientConfig,
+) -> Result<TunnelStream, String> {
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| "HTTPS 代理主机名无效")?;
+    let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .map_err(|e| format!("HTTPS 代理 TLS 连接失败: {e}"))?;
+    Ok(Box::new(stream))
+}
+
+async fn send_connect(
+    mut stream: TunnelStream,
+    target: &OutboundTarget,
+    host: &str,
+    port: u16,
+) -> Result<TunnelStream, String> {
     let dest = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -326,6 +382,9 @@ async fn connect_via_http_proxy(
         if resp_buf.ends_with(b"\r\n\r\n") {
             break;
         }
+    }
+    if !resp_buf.ends_with(b"\r\n\r\n") {
+        return Err("CONNECT 响应头过长".into());
     }
     let header_str = String::from_utf8_lossy(&resp_buf);
     let first_line = header_str.lines().next().unwrap_or("");
@@ -415,17 +474,29 @@ async fn connect_via_socks5_proxy(
     match head[3] {
         0x01 => {
             let mut rest = [0u8; 6];
-            stream.read_exact(&mut rest).await.map_err(|e| e.to_string())?;
+            stream
+                .read_exact(&mut rest)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         0x03 => {
             let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await.map_err(|e| e.to_string())?;
+            stream
+                .read_exact(&mut len)
+                .await
+                .map_err(|e| e.to_string())?;
             let mut rest = vec![0u8; len[0] as usize + 2];
-            stream.read_exact(&mut rest).await.map_err(|e| e.to_string())?;
+            stream
+                .read_exact(&mut rest)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         0x04 => {
             let mut rest = [0u8; 18];
-            stream.read_exact(&mut rest).await.map_err(|e| e.to_string())?;
+            stream
+                .read_exact(&mut rest)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         _ => return Err("SOCKS5 返回未知地址类型".into()),
     }
@@ -433,8 +504,8 @@ async fn connect_via_socks5_proxy(
 }
 
 pub async fn test_outbound_target(target: &OutboundTarget) -> Result<u64, String> {
-    let proxy = reqwest::Proxy::all(target.to_reqwest_url())
-        .map_err(|e| format!("代理 URL 无效: {e}"))?;
+    let proxy =
+        reqwest::Proxy::all(target.to_reqwest_url()).map_err(|e| format!("代理 URL 无效: {e}"))?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
         .timeout(Duration::from_secs(6))
@@ -473,6 +544,18 @@ mod tests {
 
     #[test]
     fn parses_proxy_uris_and_prevents_self_loop() {
+        for host in ["localhost.", "127.0.0.2", "[::1]", "[::ffff:127.0.0.1]"] {
+            let p = OutboundTarget::parse_uri(&format!("http://{host}:18080")).unwrap();
+            assert!(p.is_self_loop("127.0.0.1", 18080));
+            assert_eq!(OutboundTarget::parse_uri(&p.label).unwrap(), p);
+        }
+        assert_eq!(
+            OutboundTarget::parse_uri("http://proxy.test:80")
+                .unwrap()
+                .port,
+            80
+        );
+        assert!(OutboundTarget::parse_uri("http://localhost:0").is_err());
         let p1 = OutboundTarget::parse_uri("127.0.0.1:7890").unwrap();
         assert_eq!(p1.protocol, OutboundProtocol::Http);
         assert_eq!(p1.port, 7890);
@@ -484,7 +567,10 @@ mod tests {
         assert_eq!(p2.protocol, OutboundProtocol::Socks5);
         assert_eq!(p2.username.as_deref(), Some("alice"));
         assert_eq!(p2.password.as_deref(), Some("secret"));
-        assert_eq!(p2.to_reqwest_url(), "socks5h://alice:secret@proxy.example.com:1080");
+        assert_eq!(
+            p2.to_reqwest_url(),
+            "socks5h://alice:secret@proxy.example.com:1080"
+        );
     }
 
     #[test]
@@ -517,5 +603,104 @@ mod tests {
         settings.outbound_proxy.auto_chain = false;
         assert!(resolve_active_target(&settings).is_none());
         assert!(!should_use_proxy("example.com", &settings));
+    }
+
+    #[tokio::test]
+    async fn socks5_proxy_keeps_destination_resolution_remote() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 3];
+            tcp.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            tcp.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 5];
+            tcp.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 3]);
+            let mut name = vec![0; request[4] as usize];
+            tcp.read_exact(&mut name).await.unwrap();
+            assert_eq!(name, b"remote.invalid");
+            assert_eq!(tcp.read_u16().await.unwrap(), 443);
+            tcp.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 1, 2, 42]).await.unwrap();
+        });
+        let mut cfg = AppSettings::default();
+        cfg.outbound_proxy.manual_proxy = format!("socks5h://{addr}");
+        cfg.outbound_proxy.fallback_to_direct = false;
+        let (mut tunnel, proxied) = connect_tcp_for_host("remote.invalid", 443, &cfg).await.unwrap();
+        assert!(proxied);
+        assert_eq!(tunnel.read_u8().await.unwrap(), 42);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unavailable_upstream_respects_direct_fallback() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = origin.local_addr().unwrap().port();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = AppSettings::default();
+        cfg.outbound_proxy.manual_proxy = format!("http://{}", proxy.local_addr().unwrap());
+        cfg.outbound_proxy.bypass_lan = false;
+        cfg.outbound_proxy.fallback_to_direct = false;
+        drop(proxy);
+        assert!(connect_tcp_for_host("127.0.0.1", port, &cfg).await.is_err());
+        cfg.outbound_proxy.fallback_to_direct = true;
+        let (_, proxied) = connect_tcp_for_host("127.0.0.1", port, &cfg).await.unwrap();
+        assert!(!proxied);
+    }
+
+    #[tokio::test]
+    async fn https_proxy_verifies_tls_before_connect() {
+        use crate::proxy::ca::CertificateAuthority;
+        use rustls::{ClientConfig, RootCertStore};
+        use tokio::net::TcpListener;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let ca = CertificateAuthority::load_or_create(&tmp).unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(ca.server_config_for_host("localhost").unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target =
+            OutboundTarget::parse_uri(&format!("https://localhost:{}", addr.port())).unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            assert!(tls.accept(tcp).await.is_err());
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = tls.accept(tcp).await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"CONNECT example.test:443 HTTP/1.1\r\n"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\nOK")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+        });
+        assert!(connect_via_outbound(&target, "example.test", 443)
+            .await
+            .is_err());
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.cert_der().into()).unwrap();
+        let config = ClientConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .unwrap()
+                .clone(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = tls_proxy_stream(tcp, "localhost", config).await.unwrap();
+        let mut tunnel = send_connect(tls, &target, "example.test", 443)
+            .await
+            .unwrap();
+        let mut reply = [0; 2];
+        tunnel.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"OK");
+        server.await.unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 }

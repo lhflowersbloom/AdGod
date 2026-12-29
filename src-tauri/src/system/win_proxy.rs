@@ -170,12 +170,13 @@ pub fn enable_system_proxy(data_dir: &Path, host: &str, port: u16) -> Result<(),
 pub fn detect_external_system_proxy(data_dir: &Path, self_host: &str, self_port: u16) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(current) = imp::read_current() {
-            if current.proxy_enable == 1 && !imp::is_pointing_to_local(&current, self_host, self_port) {
-                if let Some(raw) = current.proxy_server.as_deref() {
-                    return normalize_win_proxy_server(raw);
-                }
-            }
+        let current = imp::read_current().ok()?;
+        if !imp::is_pointing_to_local(&current, self_host, self_port) {
+            return if current.proxy_enable == 1 {
+                current.proxy_server.as_deref().and_then(normalize_win_proxy_server)
+            } else {
+                None
+            };
         }
         let backup_path = data_dir.join("proxy_backup.json");
         if let Ok(raw) = fs::read_to_string(&backup_path) {
