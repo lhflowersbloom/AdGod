@@ -622,6 +622,7 @@ async function refreshAllSubscriptions(): Promise<ExtensionSettings> {
   const desktopManaged = settings.desktop.mode === "auto" && desktopState.managingNetwork;
   const networkEnabled = desktopManaged ? false : settings.protectionEnabled;
   await syncDynamicRules(settings, subTexts, networkEnabled);
+  await notifyTabRefreshCosmetic();
   return settings;
 }
 

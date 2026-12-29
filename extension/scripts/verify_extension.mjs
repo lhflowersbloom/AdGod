@@ -206,6 +206,16 @@ function verifyTarget(browser) {
 
   const cosStarter = JSON.parse(fs.readFileSync(path.join(distDir, "rules/cosmetic_starter.json"), "utf8"));
   const h1111Sels = cosStarter.domainSelectors?.["pan.huang1111.cn"] ?? [];
+  for (const [domain, selector] of [
+    ["www.baidu.com", "#content_left .ec-pc-huanxin-grid:has(.ec-tuiguang)"],
+    ["www.baidu.com", '#content_left > .result:has(> .se_st_footer a.m[data-landurl][href*="baidu.com/baidu.php"])'],
+    ["www.bilibili.com", "body > .adcard:has(.palette-button-adcard .ad-img)"],
+    ["news.163.com", ".area_column_ad.mod_js_ad"],
+    ["news.sina.com.cn", "#hot_list_ad"],
+  ]) {
+    assert.ok(cosStarter.domainSelectors[domain]?.includes(selector), `Missing ${domain} selector`);
+    assert.ok(!cosStarter.globalSelectors.includes(selector), `Unexpected global selector: ${selector}`);
+  }
   assert.ok(h1111Sels.includes("html > iframe"), `[${browser}] cosmetic_starter.json missing pan.huang1111.cn html > iframe`);
   assert.ok(
     h1111Sels.includes("[data-cloudreve-ad-control]"),
@@ -276,6 +286,11 @@ assert.deepEqual(cosRule, { domains: ["news.example.com"], selector: ".ad-banner
 
 const cosExc = parser.parseCosmeticRule("news.example.com#@#.ad-banner");
 assert.equal(cosExc.isException, true);
+assert.equal(parser.cosmeticMatchesHost(["example.com", "~news.example.com"], "www.news.example.com"), false);
+assert.equal(parser.cosmeticMatchesHost(["example.com", "~news.example.com"], "www.example.com"), true);
+assert.equal(parser.cosmeticMatchesHost(["~example.com"], "anotherexample.com"), true);
+assert.equal(parser.cosmeticMatchesHost(["~example.com"], "example.com"), false);
+assert.equal(parser.parseCosmeticRule("example.com##+js(noop)"), null);
 
 const compiled = parser.compileFilterText("||a.com^\n||b.com^\n##.ad-box", 100, 10);
 assert.equal(compiled.dnrRules.length, 2);

@@ -382,7 +382,8 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 fn infer_request_type(url: &str, headers: &HeaderMap, method: &Method) -> &'static str {
     if let Some(dest) = headers.get("sec-fetch-dest").and_then(|v| v.to_str().ok()) {
         return match dest {
-            "document" | "iframe" | "frame" => "document",
+            "document" => "document",
+            "iframe" | "frame" => "subdocument",
             "script" => "script",
             "image" => "image",
             "style" => "stylesheet",
@@ -712,7 +713,7 @@ pub async fn handle_http_request(
     headers.remove(hyper::header::CONTENT_LENGTH);
 
     // Ensure HTML documents negotiate encodings supported by html_injector (avoid zstd)
-    if request_type == "document" {
+    if matches!(request_type, "document" | "subdocument") {
         if let Some(ae) = headers
             .get(hyper::header::ACCEPT_ENCODING)
             .and_then(|v| v.to_str().ok())
@@ -916,18 +917,20 @@ pub async fn handle_http_request(
     // 6. HTML Cosmetic CSS + WebRTC blocker + Userscripts injection
     if let Some(body) = final_body.as_mut() {
         if active && !allowlisted && status == StatusCode::OK {
-            let (selectors, adblock_css) = if cfg_snapshot.ad_blocker.enabled {
+            let selectors = if cfg_snapshot.ad_blocker.enabled {
                 ctx.adblock.get_cosmetic_css(&full_url)
             } else {
-                (vec![], String::new())
+                vec![]
             };
             let mut scripts: Vec<(String, String)> = Vec::new();
             if cfg_snapshot.ad_blocker.enabled {
                 let domain_selectors = ctx.adblock.get_domain_cosmetic_selectors(&req_host);
-                scripts.push((
-                    "AdGod DOM Shield".into(),
-                    build_dom_shield_script(&domain_selectors),
-                ));
+                if !domain_selectors.is_empty() {
+                    scripts.push((
+                        "AdGod DOM Shield".into(),
+                        build_dom_shield_script(&domain_selectors),
+                    ));
+                }
             }
             if cfg_snapshot.stealth.enabled && cfg_snapshot.stealth.block_webrtc {
                 scripts.push(("AdGod WebRTC Guard".into(), webrtc_blocker_script().into()));
@@ -943,7 +946,7 @@ pub async fn handle_http_request(
                 &mut resp_headers,
                 std::mem::take(body),
                 &selectors,
-                &adblock_css,
+                "",
                 &script_refs,
             );
             *body = maybe_body;
@@ -1030,6 +1033,16 @@ mod tests {
     use crate::telemetry::log_bus::LogBus;
     use crate::telemetry::sqlite::StatsDb;
     use uuid::Uuid;
+
+    #[test]
+    fn nested_frames_use_subdocument_rules() {
+        let mut headers = HeaderMap::new();
+        for dest in ["frame", "iframe", "document"] {
+            headers.insert("sec-fetch-dest", HeaderValue::from_static(dest));
+            let kind = infer_request_type("https://example.test/", &headers, &Method::GET);
+            assert_eq!(kind, if dest == "document" { "document" } else { "subdocument" });
+        }
+    }
 
     #[tokio::test]
     async fn response_body_stream_yields_chunks_without_collecting_all_bytes() {

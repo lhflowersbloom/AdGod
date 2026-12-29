@@ -1,4 +1,4 @@
-import { parseCosmeticRule } from "../shared/adblockParser";
+import { cosmeticMatchesHost, parseCosmeticRule } from "../shared/adblockParser";
 import { getSettings, isDomainAllowlisted } from "../shared/storage";
 
 interface StarterCosmetic {
@@ -12,7 +12,9 @@ const PICKER_HOST_ID = "adgod-picker-host";
 const WEBRTC_GUARD_ID = "adgod-ext-webrtc-guard";
 
 let shieldObserver: MutationObserver | null = null;
-let shieldRafPending = false;
+let shieldFrame: number | null = null;
+let revision = 0;
+const hidden = new Map<HTMLElement | SVGElement, { value: string; priority: string }>();
 let shieldApplying = false;
 let activeEnforcedSelectors: string[] = [];
 let activeHostname = "";
@@ -46,96 +48,67 @@ function isThirdPartyUrl(rawUrl: string, hostname: string): boolean {
   }
 }
 
+function restoreElement(el: HTMLElement | SVGElement): void {
+  const saved = hidden.get(el);
+  if (!saved) return;
+  if (el.style.display === "none" && el.style.getPropertyPriority("display") === "important") {
+    if (saved.value) el.style.setProperty("display", saved.value, saved.priority);
+    else el.style.removeProperty("display");
+  }
+  hidden.delete(el);
+}
+
 function forceHideElement(el: Element): void {
   if (isExtensionOwned(el)) return;
   if (el instanceof HTMLElement || el instanceof SVGElement) {
     if (el.style.getPropertyValue("display") !== "none" || el.style.getPropertyPriority("display") !== "important") {
+      hidden.set(el, { value: el.style.display, priority: el.style.getPropertyPriority("display") });
       el.style.setProperty("display", "none", "important");
     }
-    el.style.setProperty("visibility", "hidden", "important");
-    el.style.setProperty("pointer-events", "none", "important");
-    el.style.setProperty("opacity", "0", "important");
-    if (el.tagName === "IFRAME") {
-      const parent = el.parentElement;
-      const cs = getComputedStyle(el);
-      const z = parseInt(cs.zIndex, 10) || 0;
-      if (
-        parent === document.documentElement ||
-        (parent === document.body && cs.position === "fixed" && z >= 2147483640)
-      ) {
-        el.setAttribute("src", "about:blank");
-        el.remove();
-      }
-    }
-  } else {
-    el.remove();
   }
 }
 
 function enforceDomShield(): void {
-  if (shieldApplying || !document.documentElement) return;
+  if (shieldApplying || !document.documentElement || !activeEnforcedSelectors.length) return;
   shieldApplying = true;
   try {
-    // 1. Built-in Anti-Vignette / Monetag DOM Guard
-    document.querySelectorAll("meta#cloudreve-vignette-original, script[data-cloudreve-ad-script]").forEach((el) => {
-      el.remove();
-    });
-
-    document.querySelectorAll("script[data-zone]").forEach((el) => {
-      const src = el.getAttribute("src") || "";
-      const isKnownAdScript = /vignette\.min\.js|tag\.min\.js|nap5k\.com|n6wxm\.com|monetag|propeller|rtmark\.net|ldrws\.com|jhnwr\.com/i.test(src);
-      if (isKnownAdScript || (hostMatches(activeHostname, "pan.huang1111.cn") && isThirdPartyUrl(src, activeHostname))) {
-        el.remove();
-      }
-    });
-
-    document
-      .querySelectorAll(
-        '[data-cloudreve-ad-control], [data-cloudreve-vignette-frame], [data-cloudreve-ad-region], [class*="cloudreve-ad-region"]'
-      )
-      .forEach((el) => {
-        if (!isExtensionOwned(el)) {
-          forceHideElement(el);
-        }
+    const matches = new Set<Element>();
+    if (hostMatches(activeHostname, "pan.huang1111.cn")) {
+      document.querySelectorAll("meta#cloudreve-vignette-original, script[data-cloudreve-ad-script]").forEach((el) => {
+        if (activeEnforcedSelectors.some((s) => el.matches(s))) el.remove();
       });
-
-    // 2. Neutralize hostile fixed <html> > <iframe> overlays of ANY size (fullscreen vignette + top-right 420×190 push ads)
-    //    and on pan.huang1111.cn also neutralize direct <body> > <iframe> with fixed + z-index >= 2147483640
-    const isHuang1111 = hostMatches(activeHostname, "pan.huang1111.cn");
-    const iframeSelector = isHuang1111 ? "html > iframe, body > iframe" : "html > iframe";
-    document.querySelectorAll(iframeSelector).forEach((el) => {
-      if (isExtensionOwned(el) || !(el instanceof HTMLIFrameElement)) return;
-      const cs = getComputedStyle(el);
-      const z = parseInt(cs.zIndex, 10) || 0;
-      const isHtmlChild = el.parentElement === document.documentElement;
-      if (
-        (isHtmlChild && isHuang1111) ||
-        (cs.position === "fixed" && z >= 2147483640)
-      ) {
-        forceHideElement(el);
+      if (activeEnforcedSelectors.includes("script[data-zone]")) {
+        document.querySelectorAll("script[data-zone]").forEach((el) => {
+          const src = el.getAttribute("src") || "";
+          const isKnownAdScript = /vignette\.min\.js|tag\.min\.js|nap5k\.com|n6wxm\.com|monetag|propeller|rtmark\.net|ldrws\.com|jhnwr\.com/i.test(src);
+          if (isKnownAdScript || isThirdPartyUrl(src, activeHostname)) el.remove();
+        });
       }
-    });
+    }
 
-    // 3. Enforce domain-specific & user cosmetic selectors with inline !important
+    // Enforce domain-specific and user selectors, restoring recycled DOM nodes.
     for (const selector of activeEnforcedSelectors) {
       try {
         document.querySelectorAll(selector).forEach((el) => {
-          forceHideElement(el);
+          matches.add(el);
         });
       } catch {
         // ignore invalid user selector syntax
       }
     }
+    for (const el of hidden.keys()) {
+      if (!matches.has(el)) restoreElement(el);
+    }
+    matches.forEach(forceHideElement);
   } finally {
     shieldApplying = false;
   }
 }
 
 function scheduleShieldEnforce(): void {
-  if (shieldRafPending) return;
-  shieldRafPending = true;
-  requestAnimationFrame(() => {
-    shieldRafPending = false;
+  if (shieldFrame !== null) return;
+  shieldFrame = requestAnimationFrame(() => {
+    shieldFrame = null;
     enforceDomShield();
   });
 }
@@ -161,18 +134,23 @@ function disconnectShieldObserver(): void {
     shieldObserver = null;
   }
   activeEnforcedSelectors = [];
+  if (shieldFrame !== null) cancelAnimationFrame(shieldFrame);
+  shieldFrame = null;
+  for (const el of hidden.keys()) restoreElement(el);
 }
 
 async function applyCosmeticStyles(): Promise<void> {
+  const current = ++revision;
   try {
     const settings = await getSettings();
+    if (current !== revision) return;
     const existing = document.getElementById(STYLE_ID);
     const hostname = location.hostname;
-    activeHostname = hostname;
 
     if (!settings.protectionEnabled || isDomainAllowlisted(hostname, settings)) {
       if (existing) existing.remove();
       disconnectShieldObserver();
+      document.getElementById(WEBRTC_GUARD_ID)?.remove();
       return;
     }
 
@@ -199,28 +177,49 @@ async function applyCosmeticStyles(): Promise<void> {
       // ignore fetch errors on restricted frames
     }
 
-    // Apply user cosmetic rules (all active user cosmetic rules are also inline-enforced)
-    for (const entry of settings.userRules) {
-      if (!entry.enabled) continue;
-      const parsed = parseCosmeticRule(entry.rule);
-      if (!parsed) continue;
-      const matchesHere =
-        parsed.domains.length === 0 || parsed.domains.some((d) => hostMatches(hostname, d));
-      if (!matchesHere) continue;
+    function addRule(rule: string, inline: boolean): void {
+      const parsed = parseCosmeticRule(rule);
+      if (!parsed || !cosmeticMatchesHost(parsed.domains, hostname)) return;
       if (parsed.isException) exceptions.add(parsed.selector);
       else {
         selectors.add(parsed.selector);
-        enforced.add(parsed.selector);
+        if (inline) enforced.add(parsed.selector);
       }
     }
+    const subscriptions = settings.subscriptions.filter((s) => s.enabled);
+    if (subscriptions.length) {
+      const stored = await chrome.storage.local.get("rg_sub_texts");
+      const texts = stored.rg_sub_texts as Record<string, unknown> | undefined;
+      for (const sub of subscriptions) {
+        const text = texts?.[sub.id];
+        if (typeof text !== "string") continue;
+        for (const line of text.split(/\r?\n/)) {
+          if (line.includes("##") || line.includes("#@#")) addRule(line, false);
+        }
+      }
+    }
+    for (const entry of settings.userRules) {
+      if (entry.enabled) addRule(entry.rule, true);
+    }
+    if (current !== revision) return;
 
     for (const exc of exceptions) {
       selectors.delete(exc);
       enforced.delete(exc);
     }
 
-    const finalList = Array.from(selectors);
-    activeEnforcedSelectors = Array.from(enforced);
+    // Parse each selector independently: unsupported syntax must not invalidate
+    // neighboring rules. Do not interpret scriptlets or declarations as CSS.
+    const finalList = Array.from(selectors).filter((s) => {
+      try {
+        if (/[{}]/.test(s)) return false;
+        document.documentElement.matches(s);
+        return true;
+      } catch { return false; }
+    });
+    disconnectShieldObserver();
+    activeHostname = hostname;
+    activeEnforcedSelectors = finalList.filter((s) => enforced.has(s));
 
     if (finalList.length > 0) {
       let styleEl = existing as HTMLStyleElement | null;
@@ -229,42 +228,20 @@ async function applyCosmeticStyles(): Promise<void> {
         styleEl.id = STYLE_ID;
         (document.head || document.documentElement).appendChild(styleEl);
       }
-      const chunks: string[] = [];
-      for (let i = 0; i < finalList.length; i += 100) {
-        chunks.push(
-          `${finalList.slice(i, i + 100).join(", ")} { display: none !important; visibility: hidden !important; pointer-events: none !important; }`
-        );
-      }
-      styleEl.textContent = chunks.join("\n");
+      styleEl.textContent = finalList.map((s) => `${s} { display: none !important; }`).join("\n");
     } else if (existing) {
       existing.remove();
     }
 
     // Start active inline-!important enforcer + MutationObserver
-    enforceDomShield();
-    ensureShieldObserver();
-
-    // Batch dynamic unfilled ad cleanup without blocking main thread
-    if (document.body) {
-      const unfilled = Array.from(
-        document.querySelectorAll<HTMLElement>('ins.adsbygoogle[data-ad-status="unfilled"]')
-      );
-      const BATCH = 20;
-      for (let i = 0; i < unfilled.length; i += BATCH) {
-        const slice = unfilled.slice(i, i + BATCH);
-        await new Promise<void>((resolve) =>
-          requestAnimationFrame(() => {
-            for (const el of slice) el.style.setProperty("display", "none", "important");
-            resolve();
-          })
-        );
-        const sched = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
-        if (sched?.yield) await sched.yield();
-      }
+    if (activeEnforcedSelectors.length) {
+      enforceDomShield();
+      ensureShieldObserver();
     }
 
     // Optional WebRTC marker
-    if (settings.stealth.blockWebrtc && !document.getElementById(WEBRTC_GUARD_ID)) {
+    if (!settings.stealth.blockWebrtc) document.getElementById(WEBRTC_GUARD_ID)?.remove();
+    else if (!document.getElementById(WEBRTC_GUARD_ID)) {
       const marker = document.createElement("meta");
       marker.id = WEBRTC_GUARD_ID;
       marker.setAttribute("name", "adgod-webrtc-shield");

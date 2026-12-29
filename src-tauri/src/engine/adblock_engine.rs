@@ -269,11 +269,11 @@ impl AdblockManager {
         }
     }
 
-    pub fn get_cosmetic_css(&self, url: &str) -> (Vec<String>, String) {
+    pub fn get_cosmetic_css(&self, url: &str) -> Vec<String> {
         let state = self.inner.load();
         let res = state.engine.url_cosmetic_resources(url);
-        let selectors: Vec<String> = res.hide_selectors.into_iter().collect();
-        (selectors, res.injected_script)
+        // Scriptlets are not CSS; only return the engine's hide selectors.
+        res.hide_selectors.into_iter().collect()
     }
 
     pub fn get_domain_cosmetic_selectors(&self, host: &str) -> Vec<String> {
@@ -283,11 +283,10 @@ impl AdblockManager {
         let mut exceptions: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for (domains, selector, is_exception) in &state.domain_cosmetics {
-            let matches_host = domains.is_empty()
-                || domains
-                    .iter()
-                    .any(|d| clean == *d || clean.ends_with(&format!(".{d}")));
-            if !matches_host {
+            let matches = |d: &str| clean == d || clean.ends_with(&format!(".{d}"));
+            let excluded = domains.iter().filter_map(|d| d.strip_prefix('~')).any(matches);
+            let mut included = domains.iter().filter(|d| !d.starts_with('~')).peekable();
+            if excluded || (included.peek().is_some() && !included.any(|d| matches(d))) {
                 continue;
             }
             if *is_exception {
@@ -328,7 +327,7 @@ fn collect_domain_cosmetics(text: &str, out: &mut Vec<(Vec<String>, String, bool
                 .filter(|d| !d.is_empty())
                 .collect();
             let selector = line[idx + 2..].trim().to_string();
-            if !selector.is_empty() {
+            if !selector.is_empty() && !selector.starts_with("+js(") && !selector.contains(['{', '}']) {
                 out.push((domains, selector, false));
             }
         }
@@ -368,6 +367,36 @@ mod tests {
     use super::*;
     use crate::config::models::UserRuleEntry;
     use uuid::Uuid;
+
+    #[test]
+    fn site_ad_containers_are_scoped_to_the_expected_host() {
+        let manager = AdblockManager::new_fast(&AppSettings::default());
+        for (host, marker) in [
+            ("www.baidu.com", "ec-tuiguang"),
+            ("www.baidu.com", "data-landurl"),
+            ("news.163.com", "area_column_ad"),
+            ("news.sina.com.cn", "hot_list_ad"),
+            ("www.bilibili.com", "palette-button-adcard"),
+        ] {
+            assert!(manager.get_domain_cosmetic_selectors(host).iter().any(|s| s.contains(marker)));
+        }
+        assert!(manager.get_domain_cosmetic_selectors("example.org").is_empty());
+    }
+
+    #[test]
+    fn cosmetic_domains_respect_negative_scopes_and_scriptlets() {
+        let mut settings = AppSettings::default();
+        for (i, rule) in ["example.test,~news.example.test##.promo", "~example.test##.elsewhere", "example.test##+js(noop)", "shop.example.test#@#.promo"].iter().enumerate() {
+            settings.ad_blocker.user_rules.push(UserRuleEntry {
+                id: i.to_string(), rule: rule.to_string(), enabled: true, comment: None,
+            });
+        }
+        let manager = AdblockManager::new_fast(&settings);
+        assert_eq!(manager.get_domain_cosmetic_selectors("www.example.test"), [".promo"]);
+        assert_eq!(manager.get_domain_cosmetic_selectors("other.test"), [".elsewhere"]);
+        assert!(manager.get_domain_cosmetic_selectors("news.example.test").is_empty());
+        assert!(manager.get_domain_cosmetic_selectors("shop.example.test").is_empty());
+    }
 
     #[test]
     fn blocks_ads_respects_allowlist_and_hot_reloads() {
@@ -413,7 +442,7 @@ mod tests {
         assert!(!d3.blocked);
 
         // Cosmetic CSS selectors present
-        let (sels, _) = manager.get_cosmetic_css("https://example.com/index.html");
+        let sels = manager.get_cosmetic_css("https://example.com/index.html");
         assert!(sels
             .iter()
             .any(|s| s.contains(".ad-banner") || s.contains(".adsbygoogle")));

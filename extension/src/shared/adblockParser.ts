@@ -136,6 +136,24 @@ export function parseNetworkRuleToDnr(
   };
 }
 
+export function cosmeticMatchesHost(domains: string[], hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  let positive = false;
+  let matched = false;
+  for (const token of domains) {
+    const negative = token.startsWith("~");
+    const domain = negative ? token.slice(1) : token;
+    if (!domain) return false;
+    const applies = host === domain || host.endsWith(`.${domain}`);
+    if (negative && applies) return false;
+    if (!negative) {
+      positive = true;
+      matched ||= applies;
+    }
+  }
+  return !positive || matched;
+}
+
 export function parseCosmeticRule(rawRule: string): ParsedCosmeticRule | null {
   const line = rawRule.trim();
   if (!line || line.startsWith("!")) return null;
@@ -147,7 +165,7 @@ export function parseCosmeticRule(rawRule: string): ParsedCosmeticRule | null {
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
     const selector = line.slice(idx + 3).trim();
-    if (!selector) return null;
+      if (!selector || selector.startsWith("+js(") || /[{}]/.test(selector)) return null;
     return { domains, selector, isException: true };
   }
   if (line.includes("##")) {
@@ -158,7 +176,7 @@ export function parseCosmeticRule(rawRule: string): ParsedCosmeticRule | null {
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
     const selector = line.slice(idx + 2).trim();
-    if (!selector) return null;
+      if (!selector || selector.startsWith("+js(") || /[{}]/.test(selector)) return null;
     return { domains, selector, isException: false };
   }
   return null;

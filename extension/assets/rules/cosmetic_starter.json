@@ -38,6 +38,21 @@
     "[class*=\"cloudreve-ad-region\"]"
   ],
   "domainSelectors": {
+    "www.baidu.com": [
+      "#content_left .ec-pc-huanxin-grid:has(.ec-tuiguang)",
+      "#content_left > .result:has(> .se_st_footer a.m[data-landurl][href*=\"baidu.com/baidu.php\"])"
+    ],
+    "www.bilibili.com": [
+      "body > .adcard:has(.palette-button-adcard .ad-img)"
+    ],
+    "news.163.com": [
+      ".area_column_ad.mod_js_ad",
+      ".mod_top_news_ad.mod_js_ad",
+      ".mod_ad_toutu:has(.channel_ad_text_2016)"
+    ],
+    "news.sina.com.cn": [
+      "#hot_list_ad"
+    ],
     "pan.huang1111.cn": [
       "html > iframe",
       "body > iframe[style*=\"2147483647\"]",

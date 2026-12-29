@@ -311,6 +311,14 @@
 ##.baidu-ad
 ##.qq-ad-container
 ##.adgod-test-ad
+! Only remove containers with explicit promotion markers, not ordinary results or player panels.
+www.baidu.com###content_left .ec-pc-huanxin-grid:has(.ec-tuiguang)
+www.baidu.com###content_left > .result:has(> .se_st_footer a.m[data-landurl][href*="baidu.com/baidu.php"])
+www.bilibili.com##body > .adcard:has(.palette-button-adcard .ad-img)
+news.163.com##.area_column_ad.mod_js_ad
+news.163.com##.mod_top_news_ad.mod_js_ad
+news.163.com##.mod_ad_toutu:has(.channel_ad_text_2016)
+news.sina.com.cn###hot_list_ad
 ##[data-cloudreve-ad-control]
 ##[data-cloudreve-vignette-frame]
 ##[data-cloudreve-ad-region]

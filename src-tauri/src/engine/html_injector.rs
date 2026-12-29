@@ -73,12 +73,11 @@ pub fn build_dom_shield_script(domain_selectors: &[String]) -> String {
   function hideEl(el) {{
     if (isExtOwned(el)) return;
     if (el.style) {{
-      el.style.setProperty('display', 'none', 'important');
-      el.style.setProperty('visibility', 'hidden', 'important');
-      el.style.setProperty('pointer-events', 'none', 'important');
-      el.style.setProperty('opacity', '0', 'important');
+      if (el.style.display !== 'none' || el.style.getPropertyPriority('display') !== 'important') {{
+        el.style.setProperty('display', 'none', 'important');
+      }}
     }}
-    if (el.tagName === 'IFRAME') {{
+    if (IS_HUANG1111 && el.tagName === 'IFRAME') {{
       var parent = el.parentElement;
       var cs = getComputedStyle(el);
       var z = parseInt(cs.zIndex, 10) || 0;
@@ -92,6 +91,7 @@ pub fn build_dom_shield_script(domain_selectors: &[String]) -> String {
     if (applying || !document.documentElement) return;
     applying = true;
     try {{
+      if (IS_HUANG1111) {{
       var metas = document.querySelectorAll('meta#cloudreve-vignette-original, script[data-cloudreve-ad-script]');
       for (var i = 0; i < metas.length; i++) metas[i].remove();
 
@@ -119,6 +119,7 @@ pub fn build_dom_shield_script(domain_selectors: &[String]) -> String {
         }}
       }}
 
+      }}
       for (var n = 0; n < SELECTORS.length; n++) {{
         try {{
           var matched = document.querySelectorAll(SELECTORS[n]);
@@ -168,9 +169,9 @@ pub fn inject_into_html(
     let mut snippet = String::new();
     if has_cosmetic {
         snippet.push_str("\n<style id=\"adgod-cosmetic\">");
-        for chunk in cosmetic_selectors.chunks(200) {
-            if !chunk.is_empty() {
-                snippet.push_str(&chunk.join(", "));
+        for selector in cosmetic_selectors {
+            if !selector.is_empty() && !selector.contains(['{', '}', '<']) && !selector.starts_with("+js(") {
+                snippet.push_str(selector);
                 snippet.push_str(" { display: none !important; visibility: hidden !important; }\n");
             }
         }
@@ -237,7 +238,8 @@ mod tests {
         assert!(injected);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("id=\"adgod-cosmetic\""));
-        assert!(text.contains(".ad-banner, .adsbygoogle"));
+        assert!(text.contains(".ad-banner { display: none"));
+        assert!(text.contains(".adsbygoogle { display: none"));
         assert!(text.contains("window.__rg = 1;"));
         assert!(h_plain.get(CONTENT_SECURITY_POLICY).is_none());
 
