@@ -40,6 +40,10 @@ function verifyTarget(browser) {
   const manifestPath = path.join(distDir, "manifest.json");
   assert.ok(fs.existsSync(manifestPath), `${distDir}/manifest.json missing`);
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const source = browser === "firefox" ? "manifest.firefox.json" : "manifest.json";
+  assert.deepEqual(manifest, JSON.parse(fs.readFileSync(path.join(extDir, source), "utf8")),
+    `[${browser}] Stale manifest; rebuild the extension`);
+  assert.ok(manifest.permissions?.includes("nativeMessaging"), `[${browser}] Missing nativeMessaging permission`);
   assert.equal(manifest.manifest_version, 3, `[${browser}] Must be Manifest V3`);
 
   if (browser === "chrome") {
@@ -222,8 +226,15 @@ function verifyTarget(browser) {
     assert.ok(fs.existsSync(xpiPath), "[firefox] adgod-firefox.xpi missing");
     const listRaw = execFileSync("python", [
       "-c",
-      `import zipfile, json, sys; z = zipfile.ZipFile(sys.argv[1]); print(json.dumps(z.namelist()))`,
+      `import zipfile, json, sys, pathlib
+root = pathlib.Path(sys.argv[2])
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for name in ('manifest.json', 'background/service-worker.js'):
+        if z.read(name).decode('utf-8').replace('\\r\\n', '\\n') != (root / name).read_text(encoding='utf-8'):
+            sys.exit('Stale Firefox XPI: ' + name)
+    print(json.dumps(z.namelist()))`,
       xpiPath,
+      distDir,
     ]).toString("utf8");
     const entries = JSON.parse(listRaw);
     assert.ok(entries.includes("manifest.json"), "[firefox] XPI missing root manifest.json");

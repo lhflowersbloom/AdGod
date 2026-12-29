@@ -109,14 +109,17 @@ npm run tauri dev
 
 桌面端启动时会为当前 Windows 用户注册浏览器 Native Messaging Host。浏览器首次发现注册项后，可能需要完全退出并重新启动。
 
+扩展的双向同步采用增量合并：追加缺少的用户规则和白名单域名，已有规则保留各自的启用状态和备注。仅从一端的列表删除条目后，另一端的副本可能在下次同步时重新加入。开启自动同步后，桌面端断开时扩展使用本地规则，重新连接时会尝试补同步。独立模式下可手动同步。
+
 ## 构建安装包
 
 ```powershell
 npm install
-npm run ext:build:all
 $env:CARGO_INCREMENTAL = "0"
 npm run tauri build
 ```
+
+桌面端打包前会自动重建两套扩展，并核对 Native Messaging 权限、扩展清单及 Firefox XPI 内的后台脚本。Firefox 本地构建的 XPI 未经 Mozilla 签名，开发测试可临时加载，正式分发需另行签名。
 
 安装包输出目录：
 
@@ -133,8 +136,8 @@ cargo check --manifest-path src-tauri/Cargo.toml --release
 cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
 
 npm run build
-npm run ext:test
-npm run ext:test:firefox
+npm run ext:test:sync
+npm run ext:verify:all
 ```
 
 ## 数据目录

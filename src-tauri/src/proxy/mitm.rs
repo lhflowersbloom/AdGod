@@ -68,6 +68,16 @@ impl ProxyServer {
         }
     }
 
+    pub fn is_listening_at(&self, endpoint: &str) -> bool {
+        self.running.try_lock().is_ok_and(|slot| {
+            slot.as_ref().is_some_and(|listener| {
+                !listener.handle.is_finished()
+                    && !listener.cancel.is_cancelled()
+                    && endpoint.parse::<SocketAddr>().ok() == Some(listener.addr)
+            })
+        })
+    }
+
     pub async fn ensure_started(&self, host: String, port: u16) -> Result<(), String> {
         let addr: SocketAddr = format!("{host}:{port}")
             .parse()

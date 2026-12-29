@@ -22,10 +22,10 @@ import type { DesktopBridgeState, ExtensionSettings, RuntimeMessage } from "../s
 import {
   openDesktopPage,
   probeDesktopStatus,
-  pushDesktopRule,
-  setDesktopAllowlist,
-  setDesktopProtection,
-  syncWithDesktopApi,
+  pushDesktopRuleDetailed,
+  setDesktopAllowlistDetailed,
+  setDesktopProtectionDetailed,
+  syncWithDesktopApiDetailed,
   type BridgeStatusApiResponse,
 } from "./desktopBridge";
 import {
@@ -37,6 +37,47 @@ import {
 import { isUserScriptsAvailable, syncUserScripts } from "./userScriptsManager";
 
 const SUB_TEXT_KEY = "rg_sub_texts";
+const PENDING_DESKTOP_SYNC_KEY = "rg_pending_desktop_sync";
+
+let desktopOpChain: Promise<void> = Promise.resolve();
+
+function withDesktopLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = desktopOpChain.then(fn, fn);
+  desktopOpChain = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
+}
+
+async function getPendingDesktopSync(): Promise<boolean> {
+  try {
+    const res = await chrome.storage.local.get(PENDING_DESKTOP_SYNC_KEY);
+    return Boolean(res[PENDING_DESKTOP_SYNC_KEY]);
+  } catch {
+    return false;
+  }
+}
+
+async function setPendingDesktopSync(pending: boolean): Promise<void> {
+  try {
+    await chrome.storage.local.set({ [PENDING_DESKTOP_SYNC_KEY]: pending });
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function normalizeAllowlistDomain(raw: string): string {
+  let cur = raw.trim();
+  while (true) {
+    const next = cur.replace(/^(?:\*\.|\.)+/, "").replace(/\.+$/, "");
+    if (next.length === cur.length) {
+      const normalized = next.toLowerCase();
+      return normalized === "*" ? "" : normalized;
+    }
+    cur = next;
+  }
+}
 
 const HAS_ACTION_COUNT_BADGE =
   typeof chrome.declarativeNetRequest.setExtensionActionOptions === "function";
@@ -103,7 +144,9 @@ function statusResponseToState(
   lastSyncMs: number | null,
   autoMode: boolean
 ): DesktopBridgeState {
-  const managingNetwork = autoMode && resp.online && resp.protectionEnabled;
+  // Older desktops do not report the live Windows proxy route.
+  const managingNetwork = autoMode && resp.online && resp.protectionEnabled &&
+    (resp.managingNetwork ?? true);
   return {
     connected: resp.online,
     managingNetwork,
@@ -129,25 +172,41 @@ function mergeDesktopSyncIntoSettings(
 ): { changed: boolean; addedExtRules: number; addedExtAllowlist: number } {
   let addedExtRules = 0;
   let addedExtAllowlist = 0;
-  for (const r of remoteRules) {
-    const clean = (r.rule || "").trim();
-    if (!clean) continue;
-    if (!settings.userRules.some((cur) => cur.rule.trim() === clean)) {
-      settings.userRules.push({
-        id: r.id && r.id.trim() ? r.id.trim() : `desk-${Date.now()}-${addedExtRules}`,
-        rule: clean,
-        enabled: r.enabled !== false,
-        comment: r.comment ?? undefined,
-      });
-      addedExtRules++;
+  const usedIds = new Set(settings.userRules.map((cur) => cur.id.trim()));
+  const seenRules = new Set(settings.userRules.map((cur) => cur.rule.trim()));
+  const seenDomains = new Set(settings.allowlist.map(normalizeAllowlistDomain));
+  if (Array.isArray(remoteRules)) {
+    for (const r of remoteRules) {
+      const clean = (r?.rule || "").trim();
+      if (!clean) continue;
+      if (!seenRules.has(clean)) {
+        seenRules.add(clean);
+        const candidateId = r.id && r.id.trim() ? r.id.trim() : "";
+        let finalId = candidateId && !usedIds.has(candidateId) ? candidateId : `desk-${Date.now()}-${addedExtRules}`;
+        while (usedIds.has(finalId)) {
+          finalId = `${finalId}-${Math.random().toString(36).slice(2, 6)}`;
+        }
+        usedIds.add(finalId);
+        settings.userRules.push({
+          id: finalId,
+          rule: clean,
+          enabled: r.enabled !== false,
+          comment: r.comment ?? undefined,
+        });
+        addedExtRules++;
+      }
     }
   }
-  for (const raw of remoteAllowlist) {
-    const dom = raw.trim().replace(/^\*\./, "").replace(/\.$/, "").toLowerCase();
-    if (!dom) continue;
-    if (!settings.allowlist.some((d) => d.trim().toLowerCase() === dom)) {
-      settings.allowlist.push(dom);
-      addedExtAllowlist++;
+  if (Array.isArray(remoteAllowlist)) {
+    for (const raw of remoteAllowlist) {
+      if (typeof raw !== "string") continue;
+      const dom = normalizeAllowlistDomain(raw);
+      if (!dom) continue;
+      if (!seenDomains.has(dom)) {
+        seenDomains.add(dom);
+        settings.allowlist.push(dom);
+        addedExtAllowlist++;
+      }
     }
   }
   return {
@@ -157,8 +216,33 @@ function mergeDesktopSyncIntoSettings(
   };
 }
 
-async function performBidirectionalSync(settings: ExtensionSettings): Promise<{
+async function markDesktopOfflineLocked(
+  settings: ExtensionSettings,
+  prevDesktop: DesktopBridgeState,
+  opts?: { deferFullSync?: boolean }
+): Promise<DesktopBridgeState> {
+  const off: DesktopBridgeState = {
+    ...emptyDesktopState(settings.desktop.bridgePort),
+    lastCheckedMs: Date.now(),
+    lastSyncMs: prevDesktop.lastSyncMs,
+  };
+  await saveDesktopState(off);
+  if (!opts?.deferFullSync) {
+    if (prevDesktop.managingNetwork) {
+      await fullSync(settings, false);
+    } else if (prevDesktop.connected) {
+      await updateTabIcon();
+    }
+  }
+  return off;
+}
+
+async function performBidirectionalSyncLocked(opts?: {
+  deferFullSync?: boolean;
+}): Promise<{
   ok: boolean;
+  reachable: boolean;
+  changed: boolean;
   settings: ExtensionSettings;
   desktopState: DesktopBridgeState;
   summary: {
@@ -168,18 +252,32 @@ async function performBidirectionalSync(settings: ExtensionSettings): Promise<{
     addedToExtAllowlist: number;
   };
 }> {
-  const prevDesktop = await getDesktopState(settings.desktop.bridgePort);
-  const res = await syncWithDesktopApi(
-    settings.desktop.bridgePort,
-    settings.desktop.mode,
-    settings.userRules,
-    settings.allowlist
+  const snapshot = await getSettings();
+  const prevDesktop = await getDesktopState(snapshot.desktop.bridgePort);
+  const apiRes = await syncWithDesktopApiDetailed(
+    snapshot.desktop.bridgePort,
+    snapshot.desktop.mode,
+    snapshot.userRules,
+    snapshot.allowlist
   );
-  if (!res || !res.ok) {
+  const latestSettings = await getSettings();
+  const res = apiRes.data;
+  if (!apiRes.ok || !res || !res.ok) {
+    let nextDesktop = prevDesktop;
+    if (latestSettings.desktop.mode === "auto") {
+      await setPendingDesktopSync(true);
+      if (!apiRes.reachable && prevDesktop.connected) {
+        nextDesktop = await markDesktopOfflineLocked(latestSettings, prevDesktop, {
+          deferFullSync: opts?.deferFullSync,
+        });
+      }
+    }
     return {
       ok: false,
-      settings,
-      desktopState: prevDesktop,
+      reachable: apiRes.reachable,
+      changed: false,
+      settings: latestSettings,
+      desktopState: nextDesktop,
       summary: {
         addedToDesktopRules: 0,
         addedToDesktopAllowlist: 0,
@@ -188,52 +286,65 @@ async function performBidirectionalSync(settings: ExtensionSettings): Promise<{
       },
     };
   }
-  const merged = mergeDesktopSyncIntoSettings(settings, res.userRules, res.allowlist);
+  const remoteRules = Array.isArray(res.userRules) ? res.userRules : [];
+  const remoteAllowlist = Array.isArray(res.allowlist) ? res.allowlist : [];
+  const merged = mergeDesktopSyncIntoSettings(latestSettings, remoteRules, remoteAllowlist);
   if (merged.changed) {
-    await saveSettings(settings);
-    await notifyTabRefreshCosmetic();
+    await saveSettings(latestSettings);
   }
+  await setPendingDesktopSync(false);
+  const isAutoMode = latestSettings.desktop.mode === "auto";
   const nextDesktop: DesktopBridgeState = {
-    ...prevDesktop,
-    connected: true,
+    ...(isAutoMode ? prevDesktop : emptyDesktopState(latestSettings.desktop.bridgePort)),
+    connected: isAutoMode,
+    managingNetwork: isAutoMode ? prevDesktop.managingNetwork : false,
     lastCheckedMs: Date.now(),
     lastSyncMs: res.syncedAtMs || Date.now(),
-    userRulesCount: res.userRules.length,
-    allowlistCount: res.allowlist.length,
+    userRulesCount: remoteRules.length,
+    allowlistCount: remoteAllowlist.length,
   };
   await saveDesktopState(nextDesktop);
+  if (merged.changed && !opts?.deferFullSync) {
+    await fullSync(latestSettings, nextDesktop.managingNetwork);
+  }
   return {
     ok: true,
-    settings,
+    reachable: true,
+    changed: merged.changed,
+    settings: latestSettings,
     desktopState: nextDesktop,
     summary: {
-      addedToDesktopRules: res.addedToDesktopRules,
-      addedToDesktopAllowlist: res.addedToDesktopAllowlist,
+      addedToDesktopRules: res.addedToDesktopRules ?? 0,
+      addedToDesktopAllowlist: res.addedToDesktopAllowlist ?? 0,
       addedToExtRules: merged.addedExtRules,
       addedToExtAllowlist: merged.addedExtAllowlist,
     },
   };
 }
 
-async function refreshDesktopAndReconcile(
-  settings: ExtensionSettings,
-  opts?: { domain?: string; force?: boolean; autoSyncOnConnect?: boolean }
-): Promise<DesktopBridgeState> {
+async function refreshDesktopAndReconcileLocked(opts?: {
+  domain?: string;
+  force?: boolean;
+  autoSyncOnConnect?: boolean;
+  forceFullSync?: boolean;
+}): Promise<DesktopBridgeState> {
+  const settings = await getSettings();
   const prev = await getDesktopState(settings.desktop.bridgePort);
   if (settings.desktop.mode === "standalone") {
-    const off: DesktopBridgeState = {
-      ...emptyDesktopState(settings.desktop.bridgePort),
-      lastCheckedMs: Date.now(),
-      lastSyncMs: prev.lastSyncMs,
-    };
-    await saveDesktopState(off);
-    if (prev.managingNetwork) {
+    const off = await markDesktopOfflineLocked(settings, prev, { deferFullSync: true });
+    if (opts?.forceFullSync || prev.managingNetwork) {
       await fullSync(settings, false);
+    } else if (prev.connected) {
+      await updateTabIcon();
     }
     return off;
   }
 
-  if (!opts?.force && Date.now() - prev.lastCheckedMs < 8000) {
+  const elapsed = Date.now() - prev.lastCheckedMs;
+  if (!opts?.force && elapsed >= 0 && elapsed < 8000) {
+    if (opts?.forceFullSync) {
+      await fullSync(settings, prev.managingNetwork);
+    }
     return prev;
   }
 
@@ -242,15 +353,23 @@ async function refreshDesktopAndReconcile(
     settings.desktop.mode,
     opts?.domain
   );
+  const latestSettings = await getSettings();
+  if (latestSettings.desktop.mode === "standalone") {
+    const off = await markDesktopOfflineLocked(latestSettings, prev, { deferFullSync: true });
+    if (opts?.forceFullSync || prev.managingNetwork) {
+      await fullSync(latestSettings, false);
+    } else if (prev.connected) {
+      await updateTabIcon();
+    }
+    return off;
+  }
+
   if (!resp || !resp.online) {
-    const off: DesktopBridgeState = {
-      ...emptyDesktopState(settings.desktop.bridgePort),
-      lastCheckedMs: Date.now(),
-      lastSyncMs: prev.lastSyncMs,
-    };
-    await saveDesktopState(off);
-    if (prev.managingNetwork) {
-      await fullSync(settings, false);
+    const off = await markDesktopOfflineLocked(latestSettings, prev, { deferFullSync: true });
+    if (opts?.forceFullSync || prev.managingNetwork) {
+      await fullSync(latestSettings, false);
+    } else if (prev.connected) {
+      await updateTabIcon();
     }
     return off;
   }
@@ -258,21 +377,159 @@ async function refreshDesktopAndReconcile(
   let next = statusResponseToState(resp, prev.lastSyncMs, true);
   await saveDesktopState(next);
 
-  if (!prev.connected && settings.desktop.autoSyncRules && opts?.autoSyncOnConnect !== false) {
-    const synced = await performBidirectionalSync(settings);
+  let syncChanged = false;
+  const pendingSync = await getPendingDesktopSync();
+  const shouldAutoSync =
+    latestSettings.desktop.autoSyncRules &&
+    opts?.autoSyncOnConnect !== false &&
+    (!prev.connected || pendingSync);
+
+  if (shouldAutoSync) {
+    const synced = await performBidirectionalSyncLocked({ deferFullSync: true });
     if (synced.ok) {
-      next = { ...next, lastSyncMs: synced.desktopState.lastSyncMs };
+      syncChanged = synced.changed;
+      next = {
+        ...next,
+        lastCheckedMs: synced.desktopState.lastCheckedMs,
+        lastSyncMs: synced.desktopState.lastSyncMs,
+        userRulesCount: synced.desktopState.userRulesCount,
+        allowlistCount: synced.desktopState.allowlistCount,
+      };
+      if (opts?.domain && synced.summary.addedToDesktopAllowlist > 0) {
+        const postSyncResp = await probeDesktopStatus(
+          latestSettings.desktop.bridgePort,
+          latestSettings.desktop.mode,
+          opts.domain
+        );
+        if (postSyncResp?.online) {
+          next = statusResponseToState(postSyncResp, synced.desktopState.lastSyncMs, true);
+        }
+      }
       await saveDesktopState(next);
+    } else if (!synced.reachable) {
+      const postFailSettings = await getSettings();
+      const off = await markDesktopOfflineLocked(postFailSettings, prev, { deferFullSync: true });
+      if (opts?.forceFullSync || prev.managingNetwork) {
+        await fullSync(postFailSettings, false);
+      } else if (prev.connected) {
+        await updateTabIcon();
+      }
+      return off;
     }
   }
 
+  const finalSettings = await getSettings();
   if (
+    opts?.forceFullSync ||
+    syncChanged ||
     prev.managingNetwork !== next.managingNetwork ||
     prev.protectionEnabled !== next.protectionEnabled
   ) {
-    await fullSync(settings, next.managingNetwork);
+    await fullSync(finalSettings, next.managingNetwork);
+  } else if (prev.connected !== next.connected) {
+    await updateTabIcon();
   }
   return next;
+}
+
+async function refreshDesktopAndReconcile(
+  _settings?: ExtensionSettings,
+  opts?: {
+    domain?: string;
+    force?: boolean;
+    autoSyncOnConnect?: boolean;
+    forceFullSync?: boolean;
+  }
+): Promise<DesktopBridgeState> {
+  return withDesktopLock(() => refreshDesktopAndReconcileLocked(opts));
+}
+
+async function pushRuleToDesktopLocked(
+  settings: ExtensionSettings,
+  rule: string,
+  comment?: string
+): Promise<{ desktopState: DesktopBridgeState; ranFullSync: boolean }> {
+  let desktopState = await getDesktopState(settings.desktop.bridgePort);
+  let ranFullSync = false;
+  if (settings.desktop.mode === "auto") {
+    if (desktopState.connected) {
+      const res = await pushDesktopRuleDetailed(
+        settings.desktop.bridgePort,
+        settings.desktop.mode,
+        rule,
+        comment
+      );
+      if (res.ok && res.data?.ok) {
+        desktopState = {
+          ...desktopState,
+          lastCheckedMs: Date.now(),
+          userRulesCount: res.data.totalUserRules,
+        };
+        await saveDesktopState(desktopState);
+      } else {
+        await setPendingDesktopSync(true);
+        if (!res.reachable) {
+          const wasManaging = desktopState.managingNetwork;
+          desktopState = await markDesktopOfflineLocked(settings, desktopState);
+          ranFullSync = wasManaging;
+        }
+      }
+    } else {
+      await setPendingDesktopSync(true);
+    }
+  }
+  return { desktopState, ranFullSync };
+}
+
+async function toggleSiteAllowlistLocked(
+  rawDomain: string,
+  allowlisted: boolean
+): Promise<{ settings: ExtensionSettings; desktopState: DesktopBridgeState }> {
+  const domain = normalizeAllowlistDomain(rawDomain);
+  const settings = await getSettings();
+  if (domain) {
+    if (!allowlisted) {
+      settings.allowlist = settings.allowlist.filter(
+        (d) => normalizeAllowlistDomain(d) !== domain
+      );
+    } else if (!settings.allowlist.some((d) => normalizeAllowlistDomain(d) === domain)) {
+      settings.allowlist.push(domain);
+    }
+    await saveSettings(settings);
+  }
+  let desktopState = await getDesktopState(settings.desktop.bridgePort);
+  if (domain && settings.desktop.mode === "auto") {
+    if (desktopState.connected) {
+      const allowRes = await setDesktopAllowlistDetailed(
+        settings.desktop.bridgePort,
+        settings.desktop.mode,
+        domain,
+        allowlisted
+      );
+      if (allowRes.ok && allowRes.data?.ok) {
+        desktopState = {
+          ...desktopState,
+          lastCheckedMs: Date.now(),
+          siteAllowlisted: allowRes.data.siteAllowlisted,
+          allowlistCount: allowRes.data.allowlist.length,
+        };
+        await saveDesktopState(desktopState);
+      } else {
+        if (allowlisted) {
+          await setPendingDesktopSync(true);
+        }
+        if (!allowRes.reachable) {
+          desktopState = await markDesktopOfflineLocked(settings, desktopState, {
+            deferFullSync: true,
+          });
+        }
+      }
+    } else if (allowlisted) {
+      await setPendingDesktopSync(true);
+    }
+  }
+  await fullSync(settings, desktopState.managingNetwork);
+  return { settings, desktopState };
 }
 
 async function createContextMenus(): Promise<void> {
@@ -362,7 +619,8 @@ async function refreshAllSubscriptions(): Promise<ExtensionSettings> {
   await saveStoredSubTexts(subTexts);
   await saveSettings(settings);
   const desktopState = await getDesktopState(settings.desktop.bridgePort);
-  const networkEnabled = desktopState.managingNetwork ? false : settings.protectionEnabled;
+  const desktopManaged = settings.desktop.mode === "auto" && desktopState.managingNetwork;
+  const networkEnabled = desktopManaged ? false : settings.protectionEnabled;
   await syncDynamicRules(settings, subTexts, networkEnabled);
   return settings;
 }
@@ -482,6 +740,17 @@ async function fullSync(
       await chrome.declarativeNetRequest.setExtensionActionOptions({
         displayActionCountAsBadgeText: false,
       });
+    } else {
+      const tabs = await chrome.tabs.query({});
+      for (const t of tabs) {
+        if (t.id !== undefined) {
+          try {
+            await chrome.action.setBadgeText({ tabId: t.id, text: "" });
+          } catch {
+            // ignore
+          }
+        }
+      }
     }
     try {
       await chrome.action.setBadgeText({ text: settings.general.showBadge ? "PC" : "" });
@@ -499,6 +768,11 @@ async function fullSync(
       // ignore
     }
   } else {
+    try {
+      await chrome.action.setBadgeText({ text: "" });
+    } catch {
+      // ignore
+    }
     const tabs = await chrome.tabs.query({});
     const tabStats = await getTabStats();
     for (const t of tabs) {
@@ -519,9 +793,9 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   }
   const settings = reason === chrome.runtime.OnInstalledReason.INSTALL ? defaultSettings() : current;
   await createContextMenus();
-  const desktopState = await refreshDesktopAndReconcile(settings, { force: true });
-  await fullSync(settings, desktopState.managingNetwork);
-  await syncUserScripts(settings.userScripts);
+  await refreshDesktopAndReconcile(settings, { force: true, forceFullSync: true });
+  const latestSettings = await getSettings();
+  await syncUserScripts(latestSettings.userScripts);
   await chrome.alarms.create("rg-desktop-heartbeat", { periodInMinutes: 1 });
   await chrome.alarms.create("rg-periodic-update", { periodInMinutes: 720 });
   await chrome.alarms.create("rg-cleanup-bypasses", { periodInMinutes: 5 });
@@ -530,9 +804,9 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
 chrome.runtime.onStartup.addListener(async () => {
   const settings = await getSettings();
   await createContextMenus();
-  const desktopState = await refreshDesktopAndReconcile(settings, { force: true });
-  await fullSync(settings, desktopState.managingNetwork);
-  await syncUserScripts(settings.userScripts);
+  await refreshDesktopAndReconcile(settings, { force: true, forceFullSync: true });
+  const latestSettings = await getSettings();
+  await syncUserScripts(latestSettings.userScripts);
   await chrome.alarms.create("rg-desktop-heartbeat", { periodInMinutes: 1 });
 });
 
@@ -619,23 +893,26 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     try {
       const parsed = new URL(targetUrl);
       const rule = `||${parsed.hostname}${parsed.pathname}`;
-      const settings = await getSettings();
-      if (!settings.userRules.some((r) => r.rule === rule)) {
-        settings.userRules.unshift({
-          id: `ur-${Date.now()}`,
-          rule,
-          enabled: true,
-          comment: "Added from context menu",
-        });
-        await saveSettings(settings);
-        const desktopState = await getDesktopState(settings.desktop.bridgePort);
-        if (settings.desktop.mode === "auto" && desktopState.connected) {
-          void pushDesktopRule(settings.desktop.bridgePort, settings.desktop.mode, rule, "Added from browser context menu");
+      await withDesktopLock(async () => {
+        const settings = await getSettings();
+        if (!settings.userRules.some((r) => r.rule.trim() === rule)) {
+          settings.userRules.unshift({
+            id: `ur-${Date.now()}`,
+            rule,
+            enabled: true,
+            comment: "Added from context menu",
+          });
+          await saveSettings(settings);
+          const { desktopState, ranFullSync } = await pushRuleToDesktopLocked(
+            settings,
+            rule,
+            "Added from browser context menu"
+          );
+          if (!ranFullSync && !desktopState.managingNetwork) {
+            await syncDynamicRules(settings, await getStoredSubTexts(), settings.protectionEnabled);
+          }
         }
-        if (!desktopState.managingNetwork) {
-          await syncDynamicRules(settings, await getStoredSubTexts(), settings.protectionEnabled);
-        }
-      }
+      });
       await notifyTabToast(tabId, `AdGod 已添加屏蔽规则: ${parsed.hostname}`, "ok");
     } catch (err) {
       await notifyTabToast(tabId, `添加规则失败: ${err}`, "err");
@@ -644,24 +921,18 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 
   if (info.menuItemId === "rg-toggle-site" && tab?.url && /^https?:\/\//i.test(tab.url)) {
-    const host = new URL(tab.url).hostname.toLowerCase();
-    const settings = await getSettings();
-    const exists = settings.allowlist.includes(host);
-    if (exists) {
-      settings.allowlist = settings.allowlist.filter((d) => d !== host);
-    } else {
-      settings.allowlist.push(host);
-    }
-    await saveSettings(settings);
-    const desktopState = await getDesktopState(settings.desktop.bridgePort);
-    if (settings.desktop.mode === "auto" && desktopState.connected) {
-      await setDesktopAllowlist(settings.desktop.bridgePort, settings.desktop.mode, host, !exists);
-    }
-    await fullSync(settings, desktopState.managingNetwork);
+    const host = normalizeAllowlistDomain(new URL(tab.url).hostname);
+    if (!host) return;
+    let existed = false;
+    await withDesktopLock(async () => {
+      const settings = await getSettings();
+      existed = settings.allowlist.some((d) => normalizeAllowlistDomain(d) === host);
+      await toggleSiteAllowlistLocked(host, !existed);
+    });
     await updateTabIcon(tabId, tab.url);
     await notifyTabToast(
       tabId,
-      exists ? `AdGod 已恢复保护 ${host}` : `AdGod 已在此网站暂停 (${host})`,
+      existed ? `AdGod 已恢复保护 ${host}` : `AdGod 已在此网站暂停 (${host})`,
       "info"
     );
   }
@@ -723,15 +994,12 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResp
     try {
       switch (message.type) {
         case "GET_STATE": {
-          const [settings, stats, tabStats] = await Promise.all([
-            getSettings(),
-            getStats(),
-            getTabStats(),
-          ]);
-          const desktopState = await refreshDesktopAndReconcile(settings, {
+          const [stats, tabStats] = await Promise.all([getStats(), getTabStats()]);
+          const desktopState = await refreshDesktopAndReconcile(undefined, {
             domain: message.domain,
             force: true,
           });
+          const settings = await getSettings();
           const tabStat =
             message.tabId !== undefined
               ? (tabStats[String(message.tabId)] ?? { blocked: 0, bytesSaved: 0 })
@@ -747,152 +1015,168 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResp
           break;
         }
         case "TOGGLE_GLOBAL": {
-          const settings = await getSettings();
-          let desktopState = await getDesktopState(settings.desktop.bridgePort);
-          settings.protectionEnabled = message.enabled;
-          await saveSettings(settings);
-          if (settings.desktop.mode === "auto" && desktopState.connected) {
-            const resp = await setDesktopProtection(
-              settings.desktop.bridgePort,
-              settings.desktop.mode,
-              message.enabled
-            );
-            if (resp) {
-              desktopState = statusResponseToState(resp, desktopState.lastSyncMs, true);
-              await saveDesktopState(desktopState);
-            } else {
-              desktopState = {
-                ...emptyDesktopState(settings.desktop.bridgePort),
-                lastCheckedMs: Date.now(),
-                lastSyncMs: desktopState.lastSyncMs,
-              };
-              await saveDesktopState(desktopState);
+          const result = await withDesktopLock(async () => {
+            const settings = await getSettings();
+            let desktopState = await getDesktopState(settings.desktop.bridgePort);
+            settings.protectionEnabled = message.enabled;
+            await saveSettings(settings);
+            if (settings.desktop.mode === "auto" && desktopState.connected) {
+              const resp = await setDesktopProtectionDetailed(
+                settings.desktop.bridgePort,
+                settings.desktop.mode,
+                message.enabled
+              );
+              if (resp.ok && resp.data) {
+                desktopState = {
+                  ...statusResponseToState(resp.data, desktopState.lastSyncMs, true),
+                  siteAllowlisted: desktopState.siteAllowlisted,
+                };
+                await saveDesktopState(desktopState);
+              } else if (!resp.reachable) {
+                desktopState = await markDesktopOfflineLocked(settings, desktopState, {
+                  deferFullSync: true,
+                });
+              }
             }
-          }
-          await fullSync(settings, desktopState.managingNetwork);
-          sendResponse({ ok: true, settings, desktopState });
+            await fullSync(settings, desktopState.managingNetwork);
+            return { settings, desktopState };
+          });
+          sendResponse({ ok: true, ...result });
           break;
         }
         case "TOGGLE_SITE": {
-          const domain = message.domain.trim().toLowerCase();
-          const settings = await getSettings();
-          if (message.enabled) {
-            settings.allowlist = settings.allowlist.filter((d) => d !== domain);
-          } else if (!settings.allowlist.includes(domain)) {
-            settings.allowlist.push(domain);
-          }
-          await saveSettings(settings);
-          let desktopState = await getDesktopState(settings.desktop.bridgePort);
-          if (settings.desktop.mode === "auto" && desktopState.connected) {
-            const allowRes = await setDesktopAllowlist(
-              settings.desktop.bridgePort,
-              settings.desktop.mode,
-              domain,
-              !message.enabled
-            );
-            if (allowRes?.ok) {
-              desktopState = {
-                ...desktopState,
-                siteAllowlisted: allowRes.siteAllowlisted,
-                allowlistCount: allowRes.allowlist.length,
-              };
-              await saveDesktopState(desktopState);
-            }
-          }
-          await fullSync(settings, desktopState.managingNetwork);
-          sendResponse({ ok: true, settings, desktopState });
+          const result = await withDesktopLock(() =>
+            toggleSiteAllowlistLocked(message.domain, !message.enabled)
+          );
+          sendResponse({ ok: true, ...result });
           break;
         }
         case "UPDATE_SETTINGS": {
-          await saveSettings(message.settings);
-          const desktopState = await refreshDesktopAndReconcile(message.settings, {
-            force: true,
-            autoSyncOnConnect: false,
+          const result = await withDesktopLock(async () => {
+            const prevSettings = await getSettings();
+            await saveSettings(message.settings);
+            const switchingToAuto =
+              prevSettings.desktop.mode === "standalone" &&
+              message.settings.desktop.mode === "auto";
+            const rulesOrAllowlistShrank =
+              message.settings.userRules.length < prevSettings.userRules.length ||
+              message.settings.allowlist.length < prevSettings.allowlist.length;
+            const desktopState = await refreshDesktopAndReconcileLocked({
+              force: true,
+              autoSyncOnConnect: switchingToAuto || !rulesOrAllowlistShrank,
+              forceFullSync: true,
+            });
+            const settings = await getSettings();
+            return { settings, desktopState };
           });
-          await fullSync(message.settings, desktopState.managingNetwork);
-          sendResponse({ ok: true, settings: message.settings, desktopState });
+          sendResponse({ ok: true, ...result });
           break;
         }
         case "ADD_QUICK_RULE": {
-          const settings = await getSettings();
-          const clean = message.rule.trim();
-          if (clean && !settings.userRules.some((r) => r.rule === clean)) {
-            settings.userRules.unshift({
-              id: `ur-${Date.now()}`,
-              rule: clean,
-              enabled: true,
-              comment: message.comment,
-            });
-            await saveSettings(settings);
-            const desktopState = await getDesktopState(settings.desktop.bridgePort);
-            if (settings.desktop.mode === "auto" && desktopState.connected) {
-              await pushDesktopRule(
-                settings.desktop.bridgePort,
-                settings.desktop.mode,
-                clean,
-                message.comment
-              );
+          const result = await withDesktopLock(async () => {
+            const settings = await getSettings();
+            let desktopState = await getDesktopState(settings.desktop.bridgePort);
+            const clean = message.rule.trim();
+            if (clean && !settings.userRules.some((r) => r.rule.trim() === clean)) {
+              settings.userRules.unshift({
+                id: `ur-${Date.now()}`,
+                rule: clean,
+                enabled: true,
+                comment: message.comment,
+              });
+              await saveSettings(settings);
+              const pushed = await pushRuleToDesktopLocked(settings, clean, message.comment);
+              desktopState = pushed.desktopState;
+              if (parseCosmeticRule(clean)) {
+                if (!pushed.ranFullSync) {
+                  await notifyTabRefreshCosmetic();
+                }
+              } else if (!pushed.ranFullSync && !desktopState.managingNetwork) {
+                await syncDynamicRules(
+                  settings,
+                  await getStoredSubTexts(),
+                  settings.protectionEnabled
+                );
+              }
             }
-            if (parseCosmeticRule(clean)) {
-              await notifyTabRefreshCosmetic();
-            } else if (!desktopState.managingNetwork) {
-              await syncDynamicRules(settings, await getStoredSubTexts(), settings.protectionEnabled);
-            }
-          }
-          sendResponse({ ok: true, settings });
+            return { settings, desktopState };
+          });
+          sendResponse({ ok: true, ...result });
           break;
         }
         case "ADD_COSMETIC_RULE": {
-          const settings = await getSettings();
           const rule = `${message.domain}##${message.selector}`;
-          if (!settings.userRules.some((r) => r.rule === rule)) {
-            settings.userRules.unshift({
-              id: `cos-${Date.now()}`,
-              rule,
-              enabled: true,
-              comment: "Created via Element Picker",
-            });
-            await saveSettings(settings);
-            const desktopState = await getDesktopState(settings.desktop.bridgePort);
-            if (settings.desktop.mode === "auto" && desktopState.connected) {
-              await pushDesktopRule(
-                settings.desktop.bridgePort,
-                settings.desktop.mode,
+          const result = await withDesktopLock(async () => {
+            const settings = await getSettings();
+            let desktopState = await getDesktopState(settings.desktop.bridgePort);
+            let ranFullSync = false;
+            if (!settings.userRules.some((r) => r.rule.trim() === rule)) {
+              settings.userRules.unshift({
+                id: `cos-${Date.now()}`,
+                rule,
+                enabled: true,
+                comment: "Created via Element Picker",
+              });
+              await saveSettings(settings);
+              const pushed = await pushRuleToDesktopLocked(
+                settings,
                 rule,
                 "Created via Element Picker"
               );
+              desktopState = pushed.desktopState;
+              ranFullSync = pushed.ranFullSync;
             }
-          }
-          await notifyTabRefreshCosmetic();
-          sendResponse({ ok: true, rule });
+            if (!ranFullSync) {
+              await notifyTabRefreshCosmetic();
+            }
+            return { rule, desktopState };
+          });
+          sendResponse({ ok: true, ...result });
           break;
         }
         case "SYNC_WITH_DESKTOP": {
-          const settings = await getSettings();
-          const synced = await performBidirectionalSync(settings);
-          if (!synced.ok) {
-            sendResponse({ ok: false, error: "Desktop client unreachable" });
-            break;
-          }
-          if (settings.desktop.mode === "auto") {
-            const refreshed = await refreshDesktopAndReconcile(synced.settings, {
-              force: true,
-              autoSyncOnConnect: false,
-            });
-            sendResponse({
-              ok: true,
-              settings: synced.settings,
-              desktopState: refreshed,
-              summary: synced.summary,
-            });
-          } else {
-            sendResponse({
+          const response = await withDesktopLock(async () => {
+            const settings = await getSettings();
+            const prevDesktop = await getDesktopState(settings.desktop.bridgePort);
+            const isAuto = settings.desktop.mode === "auto";
+            const synced = await performBidirectionalSyncLocked({ deferFullSync: isAuto });
+            if (!synced.ok) {
+              if (isAuto && !synced.reachable && prevDesktop.connected) {
+                const latest = await getSettings();
+                if (prevDesktop.managingNetwork) {
+                  await fullSync(latest, false);
+                } else {
+                  await updateTabIcon();
+                }
+              }
+              return {
+                ok: false,
+                error: "Desktop client unreachable",
+                desktopState: synced.desktopState,
+              };
+            }
+            if (synced.settings.desktop.mode === "auto") {
+              const refreshed = await refreshDesktopAndReconcileLocked({
+                force: true,
+                autoSyncOnConnect: false,
+                forceFullSync: synced.changed,
+              });
+              const latest = await getSettings();
+              return {
+                ok: true,
+                settings: latest,
+                desktopState: refreshed,
+                summary: synced.summary,
+              };
+            }
+            return {
               ok: true,
               settings: synced.settings,
               desktopState: synced.desktopState,
               summary: synced.summary,
-            });
-          }
+            };
+          });
+          sendResponse(response);
           break;
         }
         case "OPEN_DESKTOP_PAGE": {

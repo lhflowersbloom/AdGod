@@ -51,6 +51,12 @@ for (const browser of targets) {
     EXT_OUT_DIR: outName,
   });
 
+  // Vite can mix CRLF source lines and LF-injected tags on Windows.
+  for (const page of ["popup", "options", "log", "blocked"]) {
+    const html = path.join(distDir, page, `${page}.html`);
+    fs.writeFileSync(html, fs.readFileSync(html, "utf8").replace(/\r+\n/g, "\n"));
+  }
+
   // Bundle background script, content scripts, and theme-init via esbuild
   await esbuild({
     entryPoints: [path.join(extDir, "src/background/service-worker.ts")],

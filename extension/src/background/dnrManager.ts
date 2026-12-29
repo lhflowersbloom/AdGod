@@ -51,7 +51,21 @@ export async function syncRulesets(
   });
 }
 
+let dynamicRuleSyncChain: Promise<void> = Promise.resolve();
+
 export async function syncDynamicRules(
+  settings: ExtensionSettings,
+  subscriptionRuleTexts: Record<string, string> = {},
+  networkEnabled = settings.protectionEnabled
+): Promise<void> {
+  const run = dynamicRuleSyncChain.then(() =>
+    syncDynamicRulesImpl(settings, subscriptionRuleTexts, networkEnabled)
+  );
+  dynamicRuleSyncChain = run.catch(() => {});
+  return run;
+}
+
+async function syncDynamicRulesImpl(
   settings: ExtensionSettings,
   subscriptionRuleTexts: Record<string, string> = {},
   networkEnabled = settings.protectionEnabled

@@ -14,6 +14,7 @@ use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -69,6 +70,8 @@ pub struct BridgeStatusResponse {
     pub version: String,
     pub bridge_port: u16,
     pub protection_enabled: bool,
+    #[serde(default)]
+    pub managing_network: bool,
     pub chained_upstream: Option<String>,
     pub ad_blocker_enabled: bool,
     pub stealth_enabled: bool,
@@ -141,6 +144,7 @@ struct RunningBridge {
 #[derive(Clone)]
 pub struct BridgeServer {
     running: Arc<AsyncMutex<Option<RunningBridge>>>,
+    mutation_lock: Arc<AsyncMutex<()>>,
     active_port: Arc<AtomicU16>,
     active_flag: Arc<AtomicBool>,
     protocol_secret: Arc<String>,
@@ -156,6 +160,7 @@ impl BridgeServer {
     pub fn new() -> Self {
         Self {
             running: Arc::new(AsyncMutex::new(None)),
+            mutation_lock: Arc::new(AsyncMutex::new(())),
             active_port: Arc::new(AtomicU16::new(18081)),
             active_flag: Arc::new(AtomicBool::new(false)),
             protocol_secret: Arc::new(format!("{}", Uuid::new_v4())),
@@ -271,10 +276,84 @@ impl BridgeServer {
 }
 
 fn normalize_domain(raw: &str) -> String {
-    raw.trim()
-        .trim_end_matches('.')
-        .trim_start_matches("*.")
-        .to_ascii_lowercase()
+    let mut cur = raw.trim();
+    loop {
+        let next = cur
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .trim_end_matches('.');
+        if next.len() == cur.len() {
+            let normalized = next.to_ascii_lowercase();
+            return if normalized == "*" {
+                String::new()
+            } else {
+                normalized
+            };
+        }
+        cur = next;
+    }
+}
+
+fn merge_sync_into_settings(
+    cfg: &mut AppSettings,
+    incoming_rules: Vec<SyncRuleInput>,
+    incoming_allowlist: Vec<String>,
+) -> (usize, usize) {
+    let mut seen_rules: HashSet<String> = cfg
+        .ad_blocker
+        .user_rules
+        .iter()
+        .map(|r| r.rule.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let mut used_ids: HashSet<String> = cfg
+        .ad_blocker
+        .user_rules
+        .iter()
+        .map(|r| r.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+
+    let mut added_rules = 0usize;
+    for incoming in incoming_rules {
+        let clean = incoming.rule.trim().to_string();
+        if clean.is_empty() || !seen_rules.insert(clean.clone()) {
+            continue;
+        }
+        let candidate_id = incoming.id.trim();
+        let id = if candidate_id.is_empty() || used_ids.contains(candidate_id) {
+            Uuid::new_v4().to_string()
+        } else {
+            candidate_id.to_string()
+        };
+        used_ids.insert(id.clone());
+        cfg.ad_blocker.user_rules.push(UserRuleEntry {
+            id,
+            rule: clean,
+            enabled: incoming.enabled,
+            comment: incoming.comment,
+        });
+        added_rules += 1;
+    }
+
+    let mut seen_allowlist: HashSet<String> = cfg
+        .ad_blocker
+        .allowlist
+        .iter()
+        .map(|d| normalize_domain(d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    let mut added_allowlist = 0usize;
+    for raw_dom in incoming_allowlist {
+        let dom = normalize_domain(&raw_dom);
+        if dom.is_empty() || !seen_allowlist.insert(dom.clone()) {
+            continue;
+        }
+        cfg.ad_blocker.allowlist.push(dom);
+        added_allowlist += 1;
+    }
+
+    (added_rules, added_allowlist)
 }
 
 pub fn is_domain_allowlisted(domain: &str, cfg: &AppSettings) -> bool {
@@ -314,6 +393,10 @@ fn build_status_response(
         version: env!("CARGO_PKG_VERSION").to_string(),
         bridge_port,
         protection_enabled: cfg.protection_enabled,
+        managing_network: cfg.protection_enabled
+            && cfg.ad_blocker.enabled
+            && crate::system::win_proxy::get_active_proxy_server()
+                .is_some_and(|endpoint| state.proxy.is_listening_at(&endpoint)),
         chained_upstream,
         ad_blocker_enabled: cfg.ad_blocker.enabled,
         stealth_enabled: cfg.stealth.enabled,
@@ -592,6 +675,7 @@ async fn handle_request(
                 Ok(b) => b,
                 Err(e) => return error_response(StatusCode::BAD_REQUEST, &e, origin_ref),
             };
+            let _guard = state.bridge.mutation_lock.lock().await;
             let res = if let Some(ref handle) = app {
                 crate::commands::toggle_protection_shared(handle, &state, body.enabled)
                     .await
@@ -622,8 +706,9 @@ async fn handle_request(
             if domain.is_empty() {
                 return error_response(StatusCode::BAD_REQUEST, "Domain cannot be empty", origin_ref);
             }
+            let _guard = state.bridge.mutation_lock.lock().await;
             let mut cfg = state.snapshot_settings();
-            if body.allowlisted {
+            let changed = if body.allowlisted {
                 if !cfg
                     .ad_blocker
                     .allowlist
@@ -631,27 +716,40 @@ async fn handle_request(
                     .any(|d| normalize_domain(d) == domain)
                 {
                     cfg.ad_blocker.allowlist.push(domain.clone());
+                    true
+                } else {
+                    false
                 }
             } else {
+                let prev_len = cfg.ad_blocker.allowlist.len();
                 cfg.ad_blocker
                     .allowlist
                     .retain(|d| normalize_domain(d) != domain);
-            }
-            let st_save = state.clone();
-            let saved = match tokio::task::spawn_blocking(move || st_save.save_and_sync(cfg)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e, origin_ref),
-                Err(e) => {
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("Allowlist task failed: {e}"),
-                        origin_ref,
-                    )
-                }
+                cfg.ad_blocker.allowlist.len() != prev_len
             };
-            if let Some(ref handle) = app {
-                let _ = handle.emit("settings-synced", true);
-            }
+            let saved = if changed {
+                let st_save = state.clone();
+                match tokio::task::spawn_blocking(move || st_save.save_and_sync(cfg)).await {
+                    Ok(Ok(s)) => {
+                        if let Some(ref handle) = app {
+                            let _ = handle.emit("settings-synced", true);
+                        }
+                        s
+                    }
+                    Ok(Err(e)) => {
+                        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e, origin_ref)
+                    }
+                    Err(e) => {
+                        return error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("Allowlist task failed: {e}"),
+                            origin_ref,
+                        )
+                    }
+                }
+            } else {
+                cfg
+            };
             let site_allowlisted = is_domain_allowlisted(&domain, &saved);
             let resp = serde_json::json!({
                 "ok": true,
@@ -669,6 +767,7 @@ async fn handle_request(
             if trimmed.is_empty() {
                 return error_response(StatusCode::BAD_REQUEST, "Rule cannot be empty", origin_ref);
             }
+            let _guard = state.bridge.mutation_lock.lock().await;
             let mut cfg = state.snapshot_settings();
             let exists = cfg
                 .ad_blocker
@@ -723,48 +822,10 @@ async fn handle_request(
                 Ok(b) => b,
                 Err(e) => return error_response(StatusCode::BAD_REQUEST, &e, origin_ref),
             };
+            let _guard = state.bridge.mutation_lock.lock().await;
             let mut cfg = state.snapshot_settings();
-            let mut added_rules = 0usize;
-            for incoming in body.user_rules {
-                let clean = incoming.rule.trim().to_string();
-                if clean.is_empty() {
-                    continue;
-                }
-                if !cfg
-                    .ad_blocker
-                    .user_rules
-                    .iter()
-                    .any(|r| r.rule.trim() == clean)
-                {
-                    cfg.ad_blocker.user_rules.push(UserRuleEntry {
-                        id: if incoming.id.trim().is_empty() {
-                            Uuid::new_v4().to_string()
-                        } else {
-                            incoming.id.trim().to_string()
-                        },
-                        rule: clean,
-                        enabled: incoming.enabled,
-                        comment: incoming.comment,
-                    });
-                    added_rules += 1;
-                }
-            }
-            let mut added_allowlist = 0usize;
-            for raw_dom in body.allowlist {
-                let dom = normalize_domain(&raw_dom);
-                if dom.is_empty() {
-                    continue;
-                }
-                if !cfg
-                    .ad_blocker
-                    .allowlist
-                    .iter()
-                    .any(|d| normalize_domain(d) == dom)
-                {
-                    cfg.ad_blocker.allowlist.push(dom);
-                    added_allowlist += 1;
-                }
-            }
+            let (added_rules, added_allowlist) =
+                merge_sync_into_settings(&mut cfg, body.user_rules, body.allowlist);
             let saved = if added_rules > 0 || added_allowlist > 0 {
                 let st_save = state.clone();
                 match tokio::task::spawn_blocking(move || st_save.save_and_sync(cfg)).await {
@@ -1042,6 +1103,440 @@ mod tests {
         assert_eq!(rules_arr.len(), 3);
         let allow_arr = val["allowlist"].as_array().unwrap();
         assert_eq!(allow_arr.len(), 3);
+
+        state.bridge.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normalize_domain_handles_wildcards_dots_case_and_invalid_entries() {
+        assert_eq!(normalize_domain(""), "");
+        assert_eq!(normalize_domain("   "), "");
+        assert_eq!(normalize_domain("."), "");
+        assert_eq!(normalize_domain(".."), "");
+        assert_eq!(normalize_domain("*"), "");
+        assert_eq!(normalize_domain("*."), "");
+        assert_eq!(normalize_domain("*.*."), "");
+        assert_eq!(normalize_domain(" .*. "), "");
+        assert_eq!(normalize_domain("EXAMPLE.COM."), "example.com");
+        assert_eq!(normalize_domain("  *.Example.COM.  "), "example.com");
+        assert_eq!(normalize_domain(".example.com."), "example.com");
+        assert_eq!(normalize_domain(".*.sub.Example.COM.."), "sub.example.com");
+        assert_eq!(normalize_domain("*.*.sub.example.com"), "sub.example.com");
+
+        let mut cfg = AppSettings::default();
+        cfg.ad_blocker.allowlist = vec!["*.".into(), ".Example.COM.".into()];
+        assert!(!is_domain_allowlisted("*.", &cfg));
+        assert!(!is_domain_allowlisted("*", &cfg));
+        assert!(is_domain_allowlisted("example.com", &cfg));
+        assert!(is_domain_allowlisted("sub.EXAMPLE.com.", &cfg));
+        assert!(!is_domain_allowlisted("notexample.com", &cfg));
+    }
+
+    #[test]
+    fn sync_merge_is_incremental_deduplicates_and_prevents_id_collisions() {
+        let mut cfg = AppSettings::default();
+        cfg.ad_blocker.user_rules = vec![UserRuleEntry {
+            id: "shared-id".into(),
+            rule: "  ||desktop-only.example^  ".into(),
+            enabled: false,
+            comment: Some("desktop disabled".into()),
+        }];
+        cfg.ad_blocker.allowlist = vec![
+            "Desktop-Allow.Example".into(),
+            "*.Existing-Wild.Example.".into(),
+        ];
+
+        let incoming_rules = vec![
+            // Matches existing desktop rule after trim; must preserve desktop disabled state.
+            SyncRuleInput {
+                id: "other-id".into(),
+                rule: "||desktop-only.example^".into(),
+                enabled: true,
+                comment: Some("ext enabled".into()),
+            },
+            // Blank rule should be ignored.
+            SyncRuleInput {
+                id: "blank".into(),
+                rule: "   ".into(),
+                enabled: true,
+                comment: None,
+            },
+            // Distinct rule whose ID collides with desktop's "shared-id".
+            SyncRuleInput {
+                id: "shared-id".into(),
+                rule: "  ||ext-collide.example^  ".into(),
+                enabled: true,
+                comment: Some("collide".into()),
+            },
+            // Duplicate of the previous incoming rule in the same batch.
+            SyncRuleInput {
+                id: "dup-rule-id".into(),
+                rule: "||ext-collide.example^".into(),
+                enabled: false,
+                comment: Some("duplicate".into()),
+            },
+            // Two distinct rules sharing the same incoming ID.
+            SyncRuleInput {
+                id: "batch-id".into(),
+                rule: "||batch-one.example^".into(),
+                enabled: true,
+                comment: None,
+            },
+            SyncRuleInput {
+                id: "batch-id".into(),
+                rule: "||batch-two.example^".into(),
+                enabled: true,
+                comment: None,
+            },
+            // Empty/whitespace ID should get a generated UUID.
+            SyncRuleInput {
+                id: "   ".into(),
+                rule: "||no-id.example^".into(),
+                enabled: true,
+                comment: None,
+            },
+        ];
+        let incoming_allowlist = vec![
+            "desktop-allow.example.".into(),
+            "existing-wild.example".into(),
+            "*.".into(),
+            "*".into(),
+            ".".into(),
+            "   ".into(),
+            ".Ext-Only.Example.".into(),
+            "*.ext-only.example".into(),
+            "EXT-ONLY.EXAMPLE.".into(),
+        ];
+
+        let (added_rules, added_allowlist) =
+            merge_sync_into_settings(&mut cfg, incoming_rules.clone(), incoming_allowlist.clone());
+        assert_eq!(added_rules, 4);
+        assert_eq!(added_allowlist, 1);
+        assert_eq!(cfg.ad_blocker.user_rules.len(), 5);
+        assert_eq!(cfg.ad_blocker.allowlist.len(), 3);
+
+        // Existing desktop rule remains intact and disabled.
+        assert_eq!(cfg.ad_blocker.user_rules[0].id, "shared-id");
+        assert!(!cfg.ad_blocker.user_rules[0].enabled);
+        assert_eq!(
+            cfg.ad_blocker.user_rules[0].comment.as_deref(),
+            Some("desktop disabled")
+        );
+
+        // New rules are stored trimmed with unique, non-empty IDs.
+        let ids: HashSet<&str> = cfg
+            .ad_blocker
+            .user_rules
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), cfg.ad_blocker.user_rules.len());
+        assert!(ids.iter().all(|id| !id.trim().is_empty()));
+        assert_eq!(cfg.ad_blocker.user_rules[1].rule, "||ext-collide.example^");
+        assert_ne!(cfg.ad_blocker.user_rules[1].id, "shared-id");
+        assert!(cfg.ad_blocker.user_rules[1].enabled);
+        assert_eq!(cfg.ad_blocker.user_rules[2].id, "batch-id");
+        assert_ne!(cfg.ad_blocker.user_rules[3].id, "batch-id");
+        assert_eq!(cfg.ad_blocker.user_rules[4].rule, "||no-id.example^");
+
+        // Pre-existing desktop allowlist entries kept; new one normalized and deduplicated.
+        assert_eq!(
+            cfg.ad_blocker.allowlist,
+            vec![
+                "Desktop-Allow.Example",
+                "*.Existing-Wild.Example.",
+                "ext-only.example",
+            ]
+        );
+
+        // Repeating the exact same sync or syncing the merged set back is a strict no-op.
+        let snapshot_rules = cfg.ad_blocker.user_rules.clone();
+        let snapshot_allowlist = cfg.ad_blocker.allowlist.clone();
+        assert_eq!(
+            merge_sync_into_settings(&mut cfg, incoming_rules, incoming_allowlist),
+            (0, 0)
+        );
+        let merged_back: Vec<SyncRuleInput> = cfg
+            .ad_blocker
+            .user_rules
+            .iter()
+            .map(|r| SyncRuleInput {
+                id: r.id.clone(),
+                rule: r.rule.clone(),
+                enabled: r.enabled,
+                comment: r.comment.clone(),
+            })
+            .collect();
+        let merged_allow = cfg.ad_blocker.allowlist.clone();
+        assert_eq!(
+            merge_sync_into_settings(&mut cfg, merged_back, merged_allow),
+            (0, 0)
+        );
+        assert_eq!(cfg.ad_blocker.user_rules.len(), snapshot_rules.len());
+        assert_eq!(cfg.ad_blocker.allowlist, snapshot_allowlist);
+    }
+
+    #[tokio::test]
+    async fn bridge_repeated_sync_and_allowlist_edge_cases_over_http() {
+        let (state, tmp) = make_test_state();
+        let port = state
+            .bridge
+            .ensure_started(0, state.clone(), None)
+            .await
+            .unwrap();
+
+        // Invalid allowlist domains are rejected with 400.
+        for bad in [
+            r#"{"domain":"*.","allowlisted":true}"#,
+            r#"{"domain":".","allowlisted":true}"#,
+            r#"{"domain":"   ","allowlisted":true}"#,
+        ] {
+            let (status, _, _) = send_raw_http(
+                &state,
+                port,
+                "POST",
+                "/api/v1/allowlist",
+                &[("X-AdGod-Client", "chrome:1.0.0:test-edge")],
+                bad,
+            )
+            .await;
+            assert_eq!(status, 400, "expected 400 for {bad}");
+        }
+
+        // Allowlist add/idempotent-add/remove normalize variants consistently.
+        let (status, _, body) = send_raw_http(
+            &state,
+            port,
+            "POST",
+            "/api/v1/allowlist",
+            &[("X-AdGod-Client", "chrome:1.0.0:test-edge")],
+            r#"{"domain":".Example.COM.","allowlisted":true}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["allowlist"], serde_json::json!(["example.com"]));
+        assert_eq!(val["siteAllowlisted"], true);
+
+        let (status, _, body) = send_raw_http(
+            &state,
+            port,
+            "POST",
+            "/api/v1/allowlist",
+            &[("X-AdGod-Client", "chrome:1.0.0:test-edge")],
+            r#"{"domain":"*.EXAMPLE.COM.","allowlisted":true}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["allowlist"], serde_json::json!(["example.com"]));
+
+        let (status, _, body) = send_raw_http(
+            &state,
+            port,
+            "POST",
+            "/api/v1/allowlist",
+            &[("X-AdGod-Client", "chrome:1.0.0:test-edge")],
+            r#"{"domain":"EXAMPLE.COM.","allowlisted":false}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["allowlist"], serde_json::json!([]));
+        assert_eq!(val["siteAllowlisted"], false);
+
+        // Quick rule add trims whitespace and deduplicates repeated adds.
+        let (status, _, body) = send_raw_http(
+            &state,
+            port,
+            "POST",
+            "/api/v1/rules",
+            &[("X-AdGod-Client", "chrome:1.0.0:test-edge")],
+            r#"{"rule":"  ||trimmed.example^  ","comment":"first"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["added"], true);
+        assert_eq!(val["totalUserRules"], 1);
+
+        let (status, _, body) = send_raw_http(
+            &state,
+            port,
+            "POST",
+            "/api/v1/rules",
+            &[("X-AdGod-Client", "chrome:1.0.0:test-edge")],
+            r#"{"rule":"||trimmed.example^","comment":"second"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["added"], false);
+        assert_eq!(val["totalUserRules"], 1);
+
+        // First sync adds only valid unique rules/domains; repeated sync is a no-op.
+        let sync_payload = r#"{"userRules":[{"id":"r1","rule":"||sync-one.example^","enabled":true},{"id":"r1","rule":"||sync-two.example^","enabled":true},{"id":"r2","rule":"  ||trimmed.example^  ","enabled":false}],"allowlist":["*.Sync.Example.","sync.example","*.","."]}"#;
+        let (status, _, body) = send_raw_http(
+            &state,
+            port,
+            "POST",
+            "/api/v1/sync",
+            &[("X-AdGod-Client", "firefox:1.0.0:ff-edge")],
+            sync_payload,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let first: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(first["addedToDesktopRules"], 2);
+        assert_eq!(first["addedToDesktopAllowlist"], 1);
+        assert_eq!(first["allowlist"], serde_json::json!(["sync.example"]));
+        let rules = first["userRules"].as_array().unwrap();
+        assert_eq!(rules.len(), 3);
+        let ids: HashSet<&str> = rules.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), 3);
+
+        // Repeat with original payload -> 0 added.
+        let (status, _, body) = send_raw_http(
+            &state,
+            port,
+            "POST",
+            "/api/v1/sync",
+            &[("X-AdGod-Client", "firefox:1.0.0:ff-edge")],
+            sync_payload,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let second: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(second["addedToDesktopRules"], 0);
+        assert_eq!(second["addedToDesktopAllowlist"], 0);
+        assert_eq!(second["userRules"].as_array().unwrap().len(), 3);
+        assert_eq!(second["allowlist"].as_array().unwrap().len(), 1);
+
+        // Repeat with previously returned merged payload -> still 0 added.
+        let merged_payload = serde_json::json!({
+            "userRules": second["userRules"],
+            "allowlist": second["allowlist"],
+        })
+        .to_string();
+        let (status, _, body) = send_raw_http(
+            &state,
+            port,
+            "POST",
+            "/api/v1/sync",
+            &[("X-AdGod-Client", "firefox:1.0.0:ff-edge")],
+            &merged_payload,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let third: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(third["addedToDesktopRules"], 0);
+        assert_eq!(third["addedToDesktopAllowlist"], 0);
+        assert_eq!(third["userRules"].as_array().unwrap().len(), 3);
+        assert_eq!(third["allowlist"].as_array().unwrap().len(), 1);
+
+        state.bridge.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn bridge_concurrent_mutations_do_not_lose_updates() {
+        let (state, tmp) = make_test_state();
+        let port = state
+            .bridge
+            .ensure_started(0, state.clone(), None)
+            .await
+            .unwrap();
+
+        let (r1, r2, r_dup_a, r_dup_b, allow, sync) = tokio::join!(
+            send_raw_http(
+                &state,
+                port,
+                "POST",
+                "/api/v1/rules",
+                &[("X-AdGod-Client", "chrome:1.0.0:c1")],
+                r#"{"rule":"||conc-1.example^"}"#,
+            ),
+            send_raw_http(
+                &state,
+                port,
+                "POST",
+                "/api/v1/rules",
+                &[("X-AdGod-Client", "chrome:1.0.0:c2")],
+                r#"{"rule":"||conc-2.example^"}"#,
+            ),
+            send_raw_http(
+                &state,
+                port,
+                "POST",
+                "/api/v1/rules",
+                &[("X-AdGod-Client", "chrome:1.0.0:c3")],
+                r#"{"rule":"||conc-dup.example^"}"#,
+            ),
+            send_raw_http(
+                &state,
+                port,
+                "POST",
+                "/api/v1/rules",
+                &[("X-AdGod-Client", "chrome:1.0.0:c4")],
+                r#"{"rule":"  ||conc-dup.example^  "}"#,
+            ),
+            send_raw_http(
+                &state,
+                port,
+                "POST",
+                "/api/v1/allowlist",
+                &[("X-AdGod-Client", "chrome:1.0.0:c5")],
+                r#"{"domain":"conc-allow.example","allowlisted":true}"#,
+            ),
+            send_raw_http(
+                &state,
+                port,
+                "POST",
+                "/api/v1/sync",
+                &[("X-AdGod-Client", "firefox:1.0.0:c6")],
+                r#"{"userRules":[{"id":"sync-c","rule":"||conc-sync.example^","enabled":true}],"allowlist":["conc-sync-allow.example"]}"#,
+            ),
+        );
+
+        for resp in [&r1, &r2, &r_dup_a, &r_dup_b, &allow, &sync] {
+            assert_eq!(resp.0, 200);
+        }
+
+        let dup_a: serde_json::Value = serde_json::from_str(&r_dup_a.2).unwrap();
+        let dup_b: serde_json::Value = serde_json::from_str(&r_dup_b.2).unwrap();
+        assert_ne!(dup_a["added"], dup_b["added"]);
+
+        let cfg = state.snapshot_settings();
+        let rules: HashSet<&str> = cfg
+            .ad_blocker
+            .user_rules
+            .iter()
+            .map(|r| r.rule.as_str())
+            .collect();
+        assert_eq!(rules.len(), 4);
+        assert!(rules.contains("||conc-1.example^"));
+        assert!(rules.contains("||conc-2.example^"));
+        assert!(rules.contains("||conc-dup.example^"));
+        assert!(rules.contains("||conc-sync.example^"));
+
+        let ids: HashSet<&str> = cfg
+            .ad_blocker
+            .user_rules
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 4);
+
+        let allowlist: HashSet<String> = cfg
+            .ad_blocker
+            .allowlist
+            .iter()
+            .map(|d| normalize_domain(d))
+            .collect();
+        assert_eq!(allowlist.len(), 2);
+        assert!(allowlist.contains("conc-allow.example"));
+        assert!(allowlist.contains("conc-sync-allow.example"));
 
         state.bridge.stop();
         let _ = std::fs::remove_dir_all(&tmp);

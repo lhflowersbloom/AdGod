@@ -45,7 +45,8 @@
     "tabs",
     "scripting",
     "contextMenus",
-    "alarms"
+    "alarms",
+    "nativeMessaging"
   ],
   "optional_permissions": [
     "userScripts"

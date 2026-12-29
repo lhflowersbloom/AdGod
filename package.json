@@ -10,6 +10,9 @@
     "ext:build": "node extension/scripts/build.mjs --target=chrome",
     "ext:build:firefox": "node extension/scripts/build.mjs --target=firefox",
     "ext:build:all": "node extension/scripts/build.mjs --target=all",
+    "ext:test:sync": "node extension/scripts/test_background_sync.mjs",
+    "ext:verify:all": "node extension/scripts/verify_extension.mjs --target=all",
+    "build:desktop": "npm run ext:build:all && npm run ext:verify:all && npm run build",
     "ext:test": "node extension/scripts/verify_extension.mjs --target=chrome",
     "ext:test:firefox": "node extension/scripts/verify_extension.mjs --target=firefox"
   },
