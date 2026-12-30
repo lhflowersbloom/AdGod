@@ -99,6 +99,15 @@ fn fixture_html(host: &str) -> String {
   <div id="hot_list_ad">Sina Hot List Ad</div>
   <div id="ad-sina-generic" class="sponsored-ad">Sponsored</div>
   <article id="legit-sina-article" class="article">新浪新闻正文</article>
+  <script>
+    setTimeout(function () {
+      var el = document.createElement('div');
+      el.id = 'ad-sina-ext-spa';
+      el.className = 'ext-sub-spa-ad';
+      el.textContent = 'Ext SPA Ad';
+      document.body.appendChild(el);
+    }, 120);
+  </script>
   <script src="/app-main.js"></script>
 </body></html>"#.to_string(),
         "pan.huang1111.cn" => r#"<!doctype html>
@@ -298,6 +307,24 @@ async fn main() {
     settings.dns.enabled = false;
     settings.network.https_filtering = true;
     settings.network.https_browsers_only = false;
+    // Always mount a synthetic external subscription exercising DOM Shield and +js(...) scriptlets.
+    fs::write(
+        tmp.join("filters").join("lab-ext-dom.txt"),
+        "news.sina.com.cn##.ext-sub-spa-ad\nwww.baidu.com##+js(set-constant, __adgodScriptletFlag, true)\n",
+    )
+    .unwrap();
+    settings.ad_blocker.subscriptions.push(FilterSubscription {
+        id: "lab-ext-dom".into(),
+        name: "Lab External DOM & Scriptlet".into(),
+        description: String::new(),
+        category: FilterCategory::Ads,
+        url: "file:///lab-ext-dom.txt".into(),
+        enabled: true,
+        builtin: false,
+        rule_count: 2,
+        last_updated: None,
+        last_error: None,
+    });
     load_optional_external_filters(&mut settings, &tmp);
 
     let adblock = AdblockManager::new(&settings, &tmp);

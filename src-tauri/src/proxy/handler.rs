@@ -920,18 +920,25 @@ pub async fn handle_http_request(
     if let Some(body) = final_body.as_mut() {
         if active && !allowlisted && status == StatusCode::OK && is_html_response(&resp_headers) {
             if let Some(html) = decode_body(&resp_headers, body).and_then(|d| String::from_utf8(d).ok()) {
-                let selectors = if cfg_snapshot.ad_blocker.enabled {
-                    ctx.adblock.get_cosmetic_css_for_html(&full_url, &html)
+                let page_cosmetics = if cfg_snapshot.ad_blocker.enabled {
+                    ctx.adblock
+                        .get_page_cosmetics(&full_url, &req_host, &html)
                 } else {
-                    vec![]
+                    Default::default()
                 };
+                let selectors = page_cosmetics.css_selectors;
                 let mut scripts: Vec<(String, String)> = Vec::new();
                 if cfg_snapshot.ad_blocker.enabled {
-                    let domain_selectors = ctx.adblock.get_domain_cosmetic_selectors(&req_host);
-                    if !domain_selectors.is_empty() {
+                    if !page_cosmetics.injected_script.is_empty() {
+                        scripts.push((
+                            "AdGod Scriptlets".into(),
+                            page_cosmetics.injected_script,
+                        ));
+                    }
+                    if !page_cosmetics.dom_shield_selectors.is_empty() {
                         scripts.push((
                             "AdGod DOM Shield".into(),
-                            build_dom_shield_script(&domain_selectors),
+                            build_dom_shield_script(&page_cosmetics.dom_shield_selectors),
                         ));
                     }
                 }

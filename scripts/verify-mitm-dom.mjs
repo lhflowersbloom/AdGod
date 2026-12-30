@@ -14,6 +14,7 @@ const PROFILE = IS_RELEASE ? 'release' : 'debug';
 const SITES = [
   {
     domain: 'www.baidu.com',
+    expectScriptletFlag: true,
     expectedHidden: ['#ad-baidu-promo-1', '#ad-baidu-promo-2', '#ad-baidu-spa'],
     expectedVisible: ['#organic-baidu-1'],
     expectedBlockedUrls: ['https://pos.baidu.com/ad.js'],
@@ -35,7 +36,7 @@ const SITES = [
   },
   {
     domain: 'news.sina.com.cn',
-    expectedHidden: ['#hot_list_ad', '#ad-sina-generic'],
+    expectedHidden: ['#hot_list_ad', '#ad-sina-generic', '#ad-sina-ext-spa'],
     expectedVisible: ['#legit-sina-article'],
     expectedBlockedUrls: ['https://sax.sina.com.cn/impress?v=1'],
     expectedAllowedUrls: ['https://news.sina.com.cn/app-main.js'],
@@ -290,6 +291,7 @@ async function verifySite(cdp, site) {
         return {
           domShieldActive: window.__adgodDomShieldActive === true,
           cosmeticStylePresent: Boolean(document.getElementById('adgod-cosmetic')),
+          scriptletFlagActive: window.__adgodScriptletFlag === true,
           legitAppLoaded: window.__legitAppLoaded === true,
           adScriptExecuted: window.__adScriptExecuted === true,
           hiddenChecks: ${JSON.stringify(site.expectedHidden)}.map(checkHidden),
@@ -332,8 +334,10 @@ async function verifySite(cdp, site) {
     return {
       domain: site.domain,
       expectDomShield: site.expectDomShield !== false,
+      expectScriptletFlag: site.expectScriptletFlag === true,
       domShieldActive: d.domShieldActive,
       cosmeticStylePresent: d.cosmeticStylePresent,
+      scriptletFlagActive: d.scriptletFlagActive,
       legitAppLoaded: d.legitAppLoaded,
       adScriptExecuted: d.adScriptExecuted,
       hiddenChecks: d.hiddenChecks,
@@ -402,7 +406,8 @@ async function main() {
     for (const r of siteResults) {
       const shieldOk = !r.expectDomShield || r.domShieldActive;
       const styleOk = r.hiddenChecks.length === 0 || r.cosmeticStylePresent;
-      if (!shieldOk || !styleOk || !r.legitAppLoaded || r.adScriptExecuted) {
+      const scriptletOk = !r.expectScriptletFlag || r.scriptletFlagActive;
+      if (!shieldOk || !styleOk || !scriptletOk || !r.legitAppLoaded || r.adScriptExecuted) {
         hooksOk = false;
       }
       domAdsExpected += r.hiddenChecks.length;
@@ -457,7 +462,7 @@ async function main() {
       const nbOk = r.blockedNetChecks.filter((c) => c.blocked).length;
       const naOk = r.allowedNetChecks.filter((c) => c.allowed).length;
       console.log(
-        `  ${r.domain}: shield=${r.domShieldActive} style=${r.cosmeticStylePresent} app=${r.legitAppLoaded} adExec=${r.adScriptExecuted} | domAds=${hOk}/${r.hiddenChecks.length} domLegit=${vOk}/${r.visibleChecks.length} | netBlock=${nbOk}/${r.blockedNetChecks.length} netAllow=${naOk}/${r.allowedNetChecks.length}`,
+        `  ${r.domain}: shield=${r.domShieldActive} style=${r.cosmeticStylePresent} scriptlet=${r.scriptletFlagActive} app=${r.legitAppLoaded} adExec=${r.adScriptExecuted} | domAds=${hOk}/${r.hiddenChecks.length} domLegit=${vOk}/${r.visibleChecks.length} | netBlock=${nbOk}/${r.blockedNetChecks.length} netAllow=${naOk}/${r.allowedNetChecks.length}`,
       );
     }
 

@@ -25,6 +25,13 @@ pub struct AdblockDecision {
     pub exception: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PageCosmetics {
+    pub css_selectors: Vec<String>,
+    pub dom_shield_selectors: Vec<String>,
+    pub injected_script: String,
+}
+
 struct CompiledAdblock {
     engine: Engine,
     rule_count: usize,
@@ -152,7 +159,8 @@ impl AdblockManager {
             source_meta.insert(rec.source_index, ("用户规则".to_string(), false));
         }
 
-        let engine = Engine::new_with_filter_set(filter_set);
+        let mut engine = Engine::new_with_filter_set(filter_set);
+        engine.use_resources(crate::engine::scriptlets::builtin_scriptlet_resources());
         CompiledAdblock {
             engine,
             rule_count: total_rules,
@@ -306,6 +314,59 @@ impl AdblockManager {
             }
         }
         selectors
+    }
+
+    pub fn get_page_cosmetics(&self, url: &str, host: &str, html: &str) -> PageCosmetics {
+        const MAX_DOM_SHIELD_SELECTORS: usize = 256;
+        let state = self.inner.load();
+        let res = state.engine.url_cosmetic_resources(url);
+
+        let mut css_selectors: Vec<String> = res.hide_selectors.iter().cloned().collect();
+        let mut css_seen: std::collections::HashSet<String> =
+            css_selectors.iter().cloned().collect();
+        if !res.generichide {
+            let (classes, ids) = extract_html_classes_and_ids(html);
+            if !classes.is_empty() || !ids.is_empty() {
+                for sel in state
+                    .engine
+                    .hidden_class_id_selectors(&classes, &ids, &res.exceptions)
+                {
+                    if css_seen.insert(sel.clone()) {
+                        css_selectors.push(sel);
+                    }
+                }
+            }
+        }
+
+        // Merge builtin/user domain selectors with engine-resolved domain selectors
+        // (which include external subscriptions with `#@#` and `~domain` already applied).
+        let mut dom_shield_selectors: Vec<String> = Vec::new();
+        let mut shield_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut push_shield = |sel: &str| {
+            let s = sel.trim();
+            if dom_shield_selectors.len() >= MAX_DOM_SHIELD_SELECTORS
+                || s.is_empty()
+                || s.starts_with("+js(")
+                || s.contains(['{', '}', '<'])
+            {
+                return;
+            }
+            if shield_seen.insert(s.to_string()) {
+                dom_shield_selectors.push(s.to_string());
+            }
+        };
+        for sel in self.get_domain_cosmetic_selectors(host) {
+            push_shield(&sel);
+        }
+        for sel in &res.hide_selectors {
+            push_shield(sel);
+        }
+
+        PageCosmetics {
+            css_selectors,
+            dom_shield_selectors,
+            injected_script: res.injected_script.trim().to_string(),
+        }
     }
 
     pub fn get_domain_cosmetic_selectors(&self, host: &str) -> Vec<String> {
@@ -653,6 +714,72 @@ mod tests {
         let excepted = manager.get_cosmetic_css_for_html("https://allow.example.test/", with_ads);
         assert!(!excepted.iter().any(|s| s == ".ad-banner"), "excepted={excepted:?}");
         assert!(excepted.iter().any(|s| s == ".sponsored-ad"), "excepted={excepted:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scriptlets_and_external_subscription_dom_shield_work_with_exceptions() {
+        let tmp = std::env::temp_dir().join(format!("rg_scriptlet_ext_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("filters")).unwrap();
+        fs::write(
+            tmp.join("filters").join("ext-sub.txt"),
+            [
+                "ext.example.test##.ext-banner",
+                "ext.example.test##.ext-exempt",
+                "ext.example.test#@#.ext-exempt",
+                "ext.example.test##+js(set-constant, __adgodConst, true)",
+                "ext.example.test##+js(set, __adgodAlias, 42)",
+                "exc.example.test##+js(set-constant, __blockedScriptlet, true)",
+                "exc.example.test#@#+js(set-constant, __blockedScriptlet, true)",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.ad_blocker.subscriptions.push(crate::config::models::FilterSubscription {
+            id: "ext-sub".into(),
+            name: "Ext Sub".into(),
+            description: String::new(),
+            category: FilterCategory::Ads,
+            url: "file:///ext-sub.txt".into(),
+            enabled: true,
+            builtin: false,
+            rule_count: 7,
+            last_updated: None,
+            last_error: None,
+        });
+        let manager = AdblockManager::new(&settings, &tmp);
+
+        let ext = manager.get_page_cosmetics("https://ext.example.test/", "ext.example.test", "<html></html>");
+        assert!(
+            ext.dom_shield_selectors.iter().any(|s| s == ".ext-banner"),
+            "shield={:?}",
+            ext.dom_shield_selectors
+        );
+        assert!(
+            !ext.dom_shield_selectors.iter().any(|s| s == ".ext-exempt"),
+            "shield={:?}",
+            ext.dom_shield_selectors
+        );
+        assert!(
+            ext.injected_script.contains("__adgodConst"),
+            "script={}",
+            ext.injected_script
+        );
+        assert!(
+            ext.injected_script.contains("__adgodAlias"),
+            "script={}",
+            ext.injected_script
+        );
+
+        let exc = manager.get_page_cosmetics("https://exc.example.test/", "exc.example.test", "<html></html>");
+        assert!(
+            !exc.injected_script.contains("__blockedScriptlet"),
+            "script={}",
+            exc.injected_script
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
