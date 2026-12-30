@@ -159,9 +159,8 @@ pub async fn download_subscription(
 
     let body = get_text_with_fallback(&sub.url, proxy_url)
         .await
-        .map_err(|msg| {
+        .inspect_err(|msg| {
             sub.last_error = Some(msg.clone());
-            msg
         })?;
     let count = AdblockManager::count_rules(&body);
     let target_dir = data_dir.join("filters");

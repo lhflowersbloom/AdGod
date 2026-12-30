@@ -1,17 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
+    #[default]
     System,
     Light,
     Dark,
-}
-
-impl Default for ThemeMode {
-    fn default() -> Self {
-        ThemeMode::System
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,17 +241,12 @@ pub enum DnsProtocol {
     Udp,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum DnsBlockingMode {
+    #[default]
     ZeroIp,
     NxDomain,
-}
-
-impl Default for DnsBlockingMode {
-    fn default() -> Self {
-        DnsBlockingMode::ZeroIp
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -554,7 +544,7 @@ impl Default for OutboundProxySettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub protection_enabled: bool,
@@ -567,21 +557,4 @@ pub struct AppSettings {
     pub outbound_proxy: OutboundProxySettings,
     pub apps: Vec<ManagedApp>,
     pub extensions: Vec<UserScriptItem>,
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            protection_enabled: false,
-            general: GeneralSettings::default(),
-            ad_blocker: AdBlockerSettings::default(),
-            stealth: StealthSettings::default(),
-            dns: DnsSettings::default(),
-            browsing_security: BrowsingSecuritySettings::default(),
-            network: NetworkSettings::default(),
-            outbound_proxy: OutboundProxySettings::default(),
-            apps: vec![],
-            extensions: vec![],
-        }
-    }
 }

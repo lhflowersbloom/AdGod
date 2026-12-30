@@ -29,7 +29,7 @@ unsafe extern "system" fn address_changed(
 pub struct Watcher([HANDLE; 2]);
 
 impl Watcher {
-    pub fn new() -> Self {
+    pub fn register() -> Self {
         let mut handles = [HANDLE::default(); 2];
         // No borrowed context: the callbacks touch only the static flag.
         unsafe {

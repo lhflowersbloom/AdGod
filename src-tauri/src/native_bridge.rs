@@ -28,9 +28,9 @@ pub fn is_native_host_invocation() -> bool {
         use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
         use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
         let handle = GetStdHandle(STD_INPUT_HANDLE).ok();
-        return handle
+        handle
             .map(|h| GetFileType(h) == FILE_TYPE_PIPE)
-            .unwrap_or(false);
+            .unwrap_or(false)
     }
     #[cfg(not(target_os = "windows"))]
     false
@@ -133,10 +133,7 @@ async fn run_native_host_async() -> Result<(), String> {
         .open(pipe_name)
         .map_err(|e| format!("无法连接 AdGod Named Pipe: {e}"))?;
 
-    loop {
-        let Some(message) = read_native_message().map_err(|e| e.to_string())? else {
-            break;
-        };
+    while let Some(message) = read_native_message().map_err(|e| e.to_string())? {
         let encoded = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
         pipe.write_u32_le(encoded.len() as u32)
             .await
@@ -208,11 +205,8 @@ pub async fn start_pipe_server(state: crate::state::AppState) -> Result<(), Stri
         tokio::spawn(async move {
             let secret = secret;
             let mut pipe = server;
-            loop {
-                let len = match pipe.read_u32_le().await {
-                    Ok(v) => v as usize,
-                    Err(_) => break,
-                };
+            while let Ok(len) = pipe.read_u32_le().await {
+                let len = len as usize;
                 if len == 0 || len > 4 * 1024 * 1024 {
                     break;
                 }

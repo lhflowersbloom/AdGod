@@ -247,8 +247,7 @@ mod tests {
 
     #[test]
     fn clamps_third_party_set_cookie() {
-        let mut cfg = StealthSettings::default();
-        cfg.third_party_cookie_ttl_minutes = 5;
+        let cfg = StealthSettings { third_party_cookie_ttl_minutes: 5, ..Default::default() };
         let mut headers = HeaderMap::new();
         headers.append(
             SET_COOKIE,

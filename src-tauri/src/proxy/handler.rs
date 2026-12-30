@@ -193,7 +193,7 @@ impl ProxyContext {
                 let host = name.as_str().to_string();
                 Box::pin(async move {
                     let ips = dns.resolve_ip(&host).await.map_err(|e| {
-                        Box::new(std::io::Error::new(std::io::ErrorKind::Other, e))
+                        Box::new(std::io::Error::other(e))
                             as Box<dyn std::error::Error + Send + Sync>
                     })?;
                     let addrs: Vec<SocketAddr> =

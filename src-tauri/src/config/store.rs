@@ -43,9 +43,8 @@ pub fn load_settings(data_dir: &Path) -> AppSettings {
             return parsed;
         }
     }
-    let mut settings = AppSettings::default();
     // Pre-seed two clean example userscripts
-    settings.extensions = vec![
+    let extensions = vec![
         parse_userscript(
             "builtin-cosmetic-helper".into(),
             STARTER_COSMETIC_SCRIPT,
@@ -59,6 +58,7 @@ pub fn load_settings(data_dir: &Path) -> AppSettings {
             false,
         ),
     ];
+    let settings = AppSettings { extensions, ..Default::default() };
     let _ = save_settings(data_dir, &settings);
     settings
 }

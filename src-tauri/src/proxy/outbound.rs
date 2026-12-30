@@ -171,10 +171,7 @@ pub fn should_use_proxy(host: &str, settings: &AppSettings) -> bool {
         .trim_matches(['[', ']'])
         .to_ascii_lowercase();
 
-    if settings.outbound_proxy.bypass_lan && is_lan_or_loopback(&clean) {
-        return false;
-    }
-    true
+    !(settings.outbound_proxy.bypass_lan && is_lan_or_loopback(&clean))
 }
 
 pub fn active_internal_proxy_url(settings: &AppSettings) -> Option<String> {

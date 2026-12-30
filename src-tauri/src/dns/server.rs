@@ -396,7 +396,7 @@ impl DnsService {
                 forward_query(&server, query_wire, proxy_url.as_deref(), fallback)
                     .await
                     .map_err(|err| err.to_string()),
-                &query,
+                query,
                 &domain,
                 qtype,
                 &company,
@@ -435,7 +435,7 @@ impl DnsService {
                 forward_query(&server, query_wire, proxy_url.as_deref(), fallback)
                     .await
                     .map_err(|err| err.to_string()),
-                &query,
+                query,
                 &domain,
                 qtype,
                 &company,
@@ -460,7 +460,7 @@ impl DnsService {
             };
             let response = self.finish_dns_response(
                 result.clone(),
-                &query,
+                query,
                 &domain,
                 qtype,
                 &company,
@@ -488,7 +488,7 @@ impl DnsService {
             };
             self.finish_dns_response(
                 result,
-                &query,
+                query,
                 &domain,
                 qtype,
                 &company,
@@ -733,8 +733,7 @@ mod tests {
 
     async fn fixture() -> (DnsService, UdpSocket) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut cfg = AppSettings::default();
-        cfg.protection_enabled = false;
+        let mut cfg = AppSettings { protection_enabled: false, ..Default::default() };
         cfg.dns.cache_enabled = true;
         cfg.dns.servers.truncate(1);
         let server = &mut cfg.dns.servers[0];

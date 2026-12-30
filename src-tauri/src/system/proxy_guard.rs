@@ -89,47 +89,6 @@ fn owned(current: &ProxyBackup, backup: &ProxyBackup) -> bool {
         && current.proxy_server == backup.adgod_target
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn disabled_or_replaced_proxy_is_not_owned() {
-        let old: ProxyBackup =
-            serde_json::from_str(r#"{"proxyEnable":0,"adgodTarget":"127.0.0.1:18080"}"#).unwrap();
-        assert_eq!(old.owner, None);
-        let mut current = ProxyBackup {
-            proxy_enable: 1,
-            proxy_server: old.adgod_target.clone(),
-            ..Default::default()
-        };
-        assert!(owned(&current, &old));
-        current.proxy_enable = 0;
-        assert!(!owned(&current, &old));
-        current.proxy_enable = 1;
-        current.proxy_server = Some("127.0.0.1:12345".into());
-        assert!(!owned(&current, &old));
-    }
-
-    #[test]
-    fn stale_guard_leaves_new_session_backup_untouched() {
-        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
-        fs::create_dir(&dir).unwrap();
-        let backup = ProxyBackup {
-            owner: Some(Uuid::new_v4()),
-            ..Default::default()
-        };
-        let path = dir.join("proxy_backup.json");
-        fs::write(&path, serde_json::to_vec(&backup).unwrap()).unwrap();
-        restore(&dir, Some(Uuid::new_v4())).unwrap();
-        assert_eq!(load(&path).unwrap().unwrap().owner, backup.owner);
-        fs::write(&path, b"{invalid").unwrap();
-        assert!(restore(&dir, None).is_err());
-        assert!(path.exists());
-        fs::remove_dir_all(dir).unwrap();
-    }
-}
-
 fn restore_locked(path: &Path, backup: &ProxyBackup) -> Result<(), String> {
     let current = imp::read_current()?;
     if owned(&current, backup) {
@@ -198,4 +157,45 @@ pub(super) fn enable(dir: &Path, host: &str, port: u16) -> Result<(), String> {
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_or_replaced_proxy_is_not_owned() {
+        let old: ProxyBackup =
+            serde_json::from_str(r#"{"proxyEnable":0,"adgodTarget":"127.0.0.1:18080"}"#).unwrap();
+        assert_eq!(old.owner, None);
+        let mut current = ProxyBackup {
+            proxy_enable: 1,
+            proxy_server: old.adgod_target.clone(),
+            ..Default::default()
+        };
+        assert!(owned(&current, &old));
+        current.proxy_enable = 0;
+        assert!(!owned(&current, &old));
+        current.proxy_enable = 1;
+        current.proxy_server = Some("127.0.0.1:12345".into());
+        assert!(!owned(&current, &old));
+    }
+
+    #[test]
+    fn stale_guard_leaves_new_session_backup_untouched() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let backup = ProxyBackup {
+            owner: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let path = dir.join("proxy_backup.json");
+        fs::write(&path, serde_json::to_vec(&backup).unwrap()).unwrap();
+        restore(&dir, Some(Uuid::new_v4())).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().owner, backup.owner);
+        fs::write(&path, b"{invalid").unwrap();
+        assert!(restore(&dir, None).is_err());
+        assert!(path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

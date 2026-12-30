@@ -1065,8 +1065,7 @@ mod tests {
         });
 
         // 2. Start AdGod proxy on ephemeral port
-        let mut settings = AppSettings::default();
-        settings.protection_enabled = true;
+        let mut settings = AppSettings { protection_enabled: true, ..Default::default() };
         settings.dns.enabled = false;
         settings.network.https_browsers_only = false;
         settings.extensions.push(parse_userscript(
@@ -1289,10 +1288,7 @@ mod tests {
             .unwrap();
         tls_probe
             .write_all(
-                format!(
-                    "CONNECT tls-reject.example:443 HTTP/1.1\r\nHost: tls-reject.example:443\r\n\r\n"
-                )
-                .as_bytes(),
+                b"CONNECT tls-reject.example:443 HTTP/1.1\r\nHost: tls-reject.example:443\r\n\r\n",
             )
             .await
             .unwrap();
@@ -1514,8 +1510,7 @@ mod tests {
         });
 
         // 3. Configure AdGod to chain via mock upstream proxy (including loopback for test)
-        let mut settings = AppSettings::default();
-        settings.protection_enabled = true;
+        let mut settings = AppSettings { protection_enabled: true, ..Default::default() };
         settings.dns.enabled = false;
         settings.outbound_proxy.auto_chain = true;
         settings.outbound_proxy.bypass_lan = false;

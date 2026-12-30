@@ -229,7 +229,7 @@ impl AppState {
             .iter()
             .map(|entry| entry.value().clone())
             .collect();
-        connected_clients.sort_by(|a, b| b.last_seen_ms.cmp(&a.last_seen_ms));
+        connected_clients.sort_by_key(|client| std::cmp::Reverse(client.last_seen_ms));
 
         ExtensionIntegrationInfo {
             bridge_running,

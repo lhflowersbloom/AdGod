@@ -153,6 +153,7 @@ impl StatsDb {
         })
     }
 
+    #[expect(clippy::too_many_arguments, reason = "preserve the existing borrowed statistics API")]
     pub fn record(
         &self,
         kind: StatKind,

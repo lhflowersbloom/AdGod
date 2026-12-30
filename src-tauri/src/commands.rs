@@ -681,7 +681,7 @@ pub fn get_managed_apps(state: State<'_, AppState>) -> Vec<ManagedApp> {
             .or_insert_with(|| d.clone());
     }
     let mut out: Vec<ManagedApp> = map.into_values().collect();
-    out.sort_by(|a, b| b.requests_count.cmp(&a.requests_count));
+    out.sort_by_key(|app| std::cmp::Reverse(app.requests_count));
     out
 }
 
@@ -886,7 +886,7 @@ pub fn open_local_path(path: String, select_file: bool) -> Result<(), String> {
         }
         cmd.spawn()
             .map_err(|e| format!("无法打开资源管理器：{e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {

@@ -88,7 +88,7 @@ pub fn run() {
     let state_for_exit = app_state.clone();
 
     #[cfg(windows)]
-    let _network_watcher = system::network_change::Watcher::new();
+    let _network_watcher = system::network_change::Watcher::register();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
