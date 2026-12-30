@@ -4,6 +4,8 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const MAX_DNS_WIRE_BYTES: usize = u16::MAX as usize;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DnsCacheStats {
@@ -31,6 +33,10 @@ pub struct DnsCache {
 }
 
 impl DnsCache {
+    fn normalize_domain(domain: &str) -> String {
+        domain.trim().trim_end_matches('.').to_ascii_lowercase()
+    }
+
     pub fn new(capacity: usize) -> Self {
         let cap = NonZeroUsize::new(capacity.max(64)).unwrap();
         Self {
@@ -44,7 +50,7 @@ impl DnsCache {
     }
 
     pub fn get(&self, domain: &str, qtype: u16, tx_id: u16) -> Option<Vec<u8>> {
-        let key = (domain.to_ascii_lowercase(), qtype);
+        let key = (Self::normalize_domain(domain), qtype);
         let mut inner = self.inner.lock().ok()?;
         let now = Instant::now();
         if let Some(entry) = inner.map.get(&key) {
@@ -78,7 +84,10 @@ impl DnsCache {
         ttl_secs: u32,
     ) {
         let clamped_ttl = ttl_secs.clamp(15, 3600);
-        let key = (domain.to_ascii_lowercase(), qtype);
+        if wire_bytes.len() < 12 || wire_bytes.len() > MAX_DNS_WIRE_BYTES {
+            return;
+        }
+        let key = (Self::normalize_domain(domain), qtype);
         if let Ok(mut inner) = self.inner.lock() {
             if inner.generation != generation {
                 return;
@@ -123,5 +132,31 @@ impl DnsCache {
             inner.hits = 0;
             inner.misses = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_domain_names_and_rewrites_transaction_id() {
+        let cache = DnsCache::new(64);
+        let mut response = vec![0u8; 12];
+        response[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
+        cache.insert(0, "Example.COM.", 1, response, 60);
+
+        let hit = cache.get(" example.com ", 1, 0xabcd).unwrap();
+        assert_eq!(&hit[0..2], &0xabcdu16.to_be_bytes());
+    }
+
+    #[test]
+    fn rejects_malformed_or_oversized_wire_responses() {
+        let cache = DnsCache::new(64);
+        cache.insert(0, "example.com", 1, vec![0; 11], 60);
+        assert!(cache.get("example.com", 1, 1).is_none());
+
+        cache.insert(0, "example.com", 1, vec![0; MAX_DNS_WIRE_BYTES + 1], 60);
+        assert!(cache.get("example.com", 1, 1).is_none());
     }
 }
