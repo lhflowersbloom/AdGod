@@ -86,6 +86,7 @@ impl AdblockManager {
     }
 
     pub fn reload(&self, settings: &AppSettings, data_dir: &Path) -> usize {
+        self.update_allowlist(settings);
         let compiled = Self::compile(settings, data_dir, true);
         let count = compiled.rule_count;
         self.inner.store(Arc::new(compiled));
