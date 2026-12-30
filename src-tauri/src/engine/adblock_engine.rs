@@ -286,6 +286,28 @@ impl AdblockManager {
         res.hide_selectors.into_iter().collect()
     }
 
+    pub fn get_cosmetic_css_for_html(&self, url: &str, html: &str) -> Vec<String> {
+        let state = self.inner.load();
+        let res = state.engine.url_cosmetic_resources(url);
+        let mut selectors: Vec<String> = res.hide_selectors.into_iter().collect();
+        if !res.generichide {
+            let (classes, ids) = extract_html_classes_and_ids(html);
+            if !classes.is_empty() || !ids.is_empty() {
+                let mut seen: std::collections::HashSet<String> =
+                    selectors.iter().cloned().collect();
+                for sel in state
+                    .engine
+                    .hidden_class_id_selectors(&classes, &ids, &res.exceptions)
+                {
+                    if seen.insert(sel.clone()) {
+                        selectors.push(sel);
+                    }
+                }
+            }
+        }
+        selectors
+    }
+
     pub fn get_domain_cosmetic_selectors(&self, host: &str) -> Vec<String> {
         let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
         let state = self.inner.load();
@@ -308,6 +330,58 @@ impl AdblockManager {
         active.retain(|s| !exceptions.contains(s));
         active
     }
+}
+
+fn extract_html_classes_and_ids(html: &str) -> (Vec<String>, Vec<String>) {
+    use once_cell::sync::Lazy;
+    use regex::Regex;
+    use std::collections::HashSet;
+
+    const MAX_TOKENS: usize = 2048;
+    static CLASS_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"(?i)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+    static ID_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"(?i)\bid\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+
+    let mut classes = Vec::new();
+    let mut seen_classes = HashSet::new();
+    for cap in CLASS_RE.captures_iter(html) {
+        let raw = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        for token in raw.split_whitespace() {
+            if seen_classes.insert(token) {
+                classes.push(token.to_string());
+                if classes.len() >= MAX_TOKENS {
+                    break;
+                }
+            }
+        }
+        if classes.len() >= MAX_TOKENS {
+            break;
+        }
+    }
+
+    let mut ids = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for cap in ID_RE.captures_iter(html) {
+        let raw = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("")
+            .trim();
+        if !raw.is_empty() && seen_ids.insert(raw) {
+            ids.push(raw.to_string());
+            if ids.len() >= MAX_TOKENS {
+                break;
+            }
+        }
+    }
+
+    (classes, ids)
 }
 
 fn collect_domain_cosmetics(text: &str, out: &mut Vec<(Vec<String>, String, bool)>) {
@@ -549,6 +623,36 @@ mod tests {
         assert!(sels.iter().any(|s| s == "[data-cloudreve-vignette-frame]"));
         assert!(sels.iter().any(|s| s == "[class*=\"cloudreve-ad-region\"]"));
         assert!(sels.iter().any(|s| s == "meta#cloudreve-vignette-original"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generic_cosmetic_css_matches_html_classes_and_respects_exceptions() {
+        let tmp = std::env::temp_dir().join(format!("rg_generic_cos_{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(tmp.join("filters"));
+        let mut settings = AppSettings::default();
+        settings.ad_blocker.user_rules.push(crate::config::models::UserRuleEntry {
+            id: "exc-1".into(),
+            rule: "allow.example.test#@#.ad-banner".into(),
+            enabled: true,
+            comment: None,
+        });
+        let manager = AdblockManager::new(&settings, &tmp);
+
+        let with_ads = r#"<html><body><div class="ad-banner foo"></div><div class='sponsored-ad'></div><div id="clean"></div></body></html>"#;
+        let matched = manager.get_cosmetic_css_for_html("https://www.bilibili.com/", with_ads);
+        assert!(matched.iter().any(|s| s == ".ad-banner"), "matched={matched:?}");
+        assert!(matched.iter().any(|s| s == ".sponsored-ad"), "matched={matched:?}");
+
+        let clean_html = r#"<html><body><div id="clean" class="article"></div></body></html>"#;
+        let clean = manager.get_cosmetic_css_for_html("https://clean.example.test/", clean_html);
+        assert!(!clean.iter().any(|s| s == ".ad-banner"));
+        assert!(!clean.iter().any(|s| s == ".sponsored-ad"));
+
+        let excepted = manager.get_cosmetic_css_for_html("https://allow.example.test/", with_ads);
+        assert!(!excepted.iter().any(|s| s == ".ad-banner"), "excepted={excepted:?}");
+        assert!(excepted.iter().any(|s| s == ".sponsored-ad"), "excepted={excepted:?}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

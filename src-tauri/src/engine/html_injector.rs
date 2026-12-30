@@ -166,6 +166,22 @@ pub fn inject_into_html(
         return (raw_body, false);
     };
 
+    inject_into_decoded_html(headers, html, cosmetic_selectors, injected_css, extra_scripts)
+}
+
+pub fn inject_into_decoded_html(
+    headers: &mut HeaderMap,
+    html: String,
+    cosmetic_selectors: &[String],
+    injected_css: &str,
+    extra_scripts: &[(&str, &str)], // (name, js_code)
+) -> (Vec<u8>, bool) {
+    let has_cosmetic = !cosmetic_selectors.is_empty() || !injected_css.trim().is_empty();
+    let has_scripts = !extra_scripts.is_empty();
+    if (!has_cosmetic && !has_scripts) || !is_html_response(headers) {
+        return (html.into_bytes(), false);
+    }
+
     let mut snippet = String::new();
     if has_cosmetic {
         snippet.push_str("\n<style id=\"adgod-cosmetic\">");

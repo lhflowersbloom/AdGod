@@ -3,7 +3,9 @@ use crate::dns::server::DnsService;
 use crate::engine::adblock_engine::AdblockManager;
 use crate::engine::browsing_security::BrowsingSecurityEngine;
 use crate::engine::company_db::lookup_company_owned;
-use crate::engine::html_injector::{build_dom_shield_script, inject_into_html};
+use crate::engine::html_injector::{
+    build_dom_shield_script, decode_body, inject_into_decoded_html, is_html_response,
+};
 use crate::engine::stealth::{
     apply_request_stealth, apply_response_stealth, webrtc_blocker_script,
 };
@@ -916,46 +918,48 @@ pub async fn handle_http_request(
 
     // 6. HTML Cosmetic CSS + WebRTC blocker + Userscripts injection
     if let Some(body) = final_body.as_mut() {
-        if active && !allowlisted && status == StatusCode::OK {
-            let selectors = if cfg_snapshot.ad_blocker.enabled {
-                ctx.adblock.get_cosmetic_css(&full_url)
-            } else {
-                vec![]
-            };
-            let mut scripts: Vec<(String, String)> = Vec::new();
-            if cfg_snapshot.ad_blocker.enabled {
-                let domain_selectors = ctx.adblock.get_domain_cosmetic_selectors(&req_host);
-                if !domain_selectors.is_empty() {
-                    scripts.push((
-                        "AdGod DOM Shield".into(),
-                        build_dom_shield_script(&domain_selectors),
+        if active && !allowlisted && status == StatusCode::OK && is_html_response(&resp_headers) {
+            if let Some(html) = decode_body(&resp_headers, body).and_then(|d| String::from_utf8(d).ok()) {
+                let selectors = if cfg_snapshot.ad_blocker.enabled {
+                    ctx.adblock.get_cosmetic_css_for_html(&full_url, &html)
+                } else {
+                    vec![]
+                };
+                let mut scripts: Vec<(String, String)> = Vec::new();
+                if cfg_snapshot.ad_blocker.enabled {
+                    let domain_selectors = ctx.adblock.get_domain_cosmetic_selectors(&req_host);
+                    if !domain_selectors.is_empty() {
+                        scripts.push((
+                            "AdGod DOM Shield".into(),
+                            build_dom_shield_script(&domain_selectors),
+                        ));
+                    }
+                }
+                if cfg_snapshot.stealth.enabled && cfg_snapshot.stealth.block_webrtc {
+                    scripts.push(("AdGod WebRTC Guard".into(), webrtc_blocker_script().into()));
+                }
+                for s in matching_scripts(&cfg_snapshot.extensions, &full_url) {
+                    scripts.push((s.name.clone(), s.code.clone()));
+                }
+                let script_refs: Vec<(&str, &str)> = scripts
+                    .iter()
+                    .map(|(n, c)| (n.as_str(), c.as_str()))
+                    .collect();
+                let (maybe_body, did_inject) = inject_into_decoded_html(
+                    &mut resp_headers,
+                    html,
+                    &selectors,
+                    "",
+                    &script_refs,
+                );
+                if did_inject {
+                    *body = maybe_body;
+                    stealth_actions.push(format!(
+                        "Injected {} CSS selector(s), {} script(s)",
+                        selectors.len(),
+                        script_refs.len()
                     ));
                 }
-            }
-            if cfg_snapshot.stealth.enabled && cfg_snapshot.stealth.block_webrtc {
-                scripts.push(("AdGod WebRTC Guard".into(), webrtc_blocker_script().into()));
-            }
-            for s in matching_scripts(&cfg_snapshot.extensions, &full_url) {
-                scripts.push((s.name.clone(), s.code.clone()));
-            }
-            let script_refs: Vec<(&str, &str)> = scripts
-                .iter()
-                .map(|(n, c)| (n.as_str(), c.as_str()))
-                .collect();
-            let (maybe_body, did_inject) = inject_into_html(
-                &mut resp_headers,
-                std::mem::take(body),
-                &selectors,
-                "",
-                &script_refs,
-            );
-            *body = maybe_body;
-            if did_inject {
-                stealth_actions.push(format!(
-                    "Injected {} CSS selector(s), {} script(s)",
-                    selectors.len(),
-                    script_refs.len()
-                ));
             }
         }
     }

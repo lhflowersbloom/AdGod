@@ -212,7 +212,7 @@ impl CertificateAuthority {
         installed
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn set_installed_for_test(&self, val: bool) {
         self.installed_flag.store(val, Ordering::Relaxed);
     }
