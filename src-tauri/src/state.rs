@@ -316,8 +316,14 @@ impl AppState {
 
     pub fn save_and_sync(&self, next: AppSettings) -> Result<AppSettings, String> {
         let prev = self.snapshot_settings();
-        let adblock_changed = serde_json::to_vec(&prev.ad_blocker).ok()
-            != serde_json::to_vec(&next.ad_blocker).ok();
+        let adblock_rules_changed = prev.ad_blocker.subscriptions.iter().map(|s| (
+            &s.id, &s.name, &s.category, s.enabled, s.builtin, &s.url,
+        )).collect::<Vec<_>>()
+            != next.ad_blocker.subscriptions.iter().map(|s| (
+                &s.id, &s.name, &s.category, s.enabled, s.builtin, &s.url,
+            )).collect::<Vec<_>>()
+            || prev.ad_blocker.user_rules.iter().filter(|r| r.enabled).map(|r| &r.rule).collect::<Vec<_>>()
+                != next.ad_blocker.user_rules.iter().filter(|r| r.enabled).map(|r| &r.rule).collect::<Vec<_>>();
         let dns_rules_changed = serde_json::to_vec(&prev.dns.dns_filters).ok()
             != serde_json::to_vec(&next.dns.dns_filters).ok()
             || prev.dns.dns_user_rules != next.dns.dns_user_rules;
@@ -326,15 +332,27 @@ impl AppState {
         if let Ok(mut guard) = self.settings.write() {
             *guard = next.clone();
         }
-        if adblock_changed {
+        if adblock_rules_changed {
             self.adblock.reload(&next, &self.data_dir);
+        } else if prev.ad_blocker.allowlist != next.ad_blocker.allowlist
+            || prev.ad_blocker.allowlist_inverted != next.ad_blocker.allowlist_inverted
+        {
+            self.adblock.update_allowlist(&next);
         }
         if dns_rules_changed {
             self.dns.sync_settings(&next, &self.data_dir);
         } else {
             self.dns.update_settings_only(&next);
         }
-        self.proxy_ctx.rebuild_upstream_proxy(&next);
+        let proxy_changed = prev.outbound_proxy.auto_chain != next.outbound_proxy.auto_chain
+            || prev.outbound_proxy.manual_proxy != next.outbound_proxy.manual_proxy
+            || prev.outbound_proxy.auto_detected_proxy != next.outbound_proxy.auto_detected_proxy
+            || prev.outbound_proxy.proxy_internal_traffic != next.outbound_proxy.proxy_internal_traffic
+            || prev.network.proxy_host != next.network.proxy_host
+            || prev.network.proxy_port != next.network.proxy_port;
+        if proxy_changed {
+            self.proxy_ctx.rebuild_upstream_proxy(&next);
+        }
         Ok(next)
     }
 }

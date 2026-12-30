@@ -30,29 +30,47 @@ struct CompiledAdblock {
     rule_count: usize,
     source_meta: HashMap<usize, (String, bool)>, // source_index -> (filter_list_name, is_privacy)
     domain_cosmetics: Vec<(Vec<String>, String, bool)>, // (domains, selector, is_exception)
-    allowlist: Vec<String>,
-    allowlist_inverted: bool,
 }
 
 #[derive(Clone)]
 pub struct AdblockManager {
     inner: Arc<ArcSwap<CompiledAdblock>>,
+    allowlist: Arc<ArcSwap<AllowlistState>>,
+}
+
+struct AllowlistState { entries: Vec<String>, inverted: bool }
+
+impl AllowlistState {
+    fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            entries: settings.ad_blocker.allowlist.iter().map(|d| d.trim().trim_start_matches("*.").to_ascii_lowercase()).filter(|d| !d.is_empty()).collect(),
+            inverted: settings.ad_blocker.allowlist_inverted,
+        }
+    }
 }
 
 impl AdblockManager {
     pub fn new(settings: &AppSettings, data_dir: &Path) -> Self {
         let compiled = Self::compile(settings, data_dir, true);
+        let allowlist = AllowlistState::from_settings(settings);
         Self {
             inner: Arc::new(ArcSwap::from_pointee(compiled)),
+            allowlist: Arc::new(ArcSwap::from_pointee(allowlist)),
         }
     }
 
     pub fn new_fast(settings: &AppSettings) -> Self {
         let dummy = Path::new(".");
         let compiled = Self::compile(settings, dummy, false);
+        let allowlist = AllowlistState::from_settings(settings);
         Self {
             inner: Arc::new(ArcSwap::from_pointee(compiled)),
+            allowlist: Arc::new(ArcSwap::from_pointee(allowlist)),
         }
+    }
+
+    pub fn update_allowlist(&self, settings: &AppSettings) {
+        self.allowlist.store(Arc::new(AllowlistState::from_settings(settings)));
     }
 
     pub fn has_downloaded_external_filters(settings: &AppSettings, data_dir: &Path) -> bool {
@@ -134,21 +152,11 @@ impl AdblockManager {
         }
 
         let engine = Engine::new_with_filter_set(filter_set);
-        let allowlist = settings
-            .ad_blocker
-            .allowlist
-            .iter()
-            .map(|d| d.trim().trim_start_matches("*.").to_ascii_lowercase())
-            .filter(|d| !d.is_empty())
-            .collect();
-
         CompiledAdblock {
             engine,
             rule_count: total_rules,
             source_meta,
             domain_cosmetics,
-            allowlist,
-            allowlist_inverted: settings.ad_blocker.allowlist_inverted,
         }
     }
 
@@ -160,8 +168,8 @@ impl AdblockManager {
     }
 
     pub fn is_domain_allowlisted(&self, source_host: &str, req_host: &str) -> bool {
-        let state = self.inner.load();
-        if state.allowlist.is_empty() && !state.allowlist_inverted {
+        let state = self.allowlist.load();
+        if state.entries.is_empty() && !state.inverted {
             return false;
         }
         let target = if !source_host.is_empty() {
@@ -169,9 +177,9 @@ impl AdblockManager {
         } else {
             req_host
         };
-        let in_list = Self::host_matches_allowlist(target, &state.allowlist)
-            || Self::host_matches_allowlist(req_host, &state.allowlist);
-        if state.allowlist_inverted {
+        let in_list = Self::host_matches_allowlist(target, &state.entries)
+            || Self::host_matches_allowlist(req_host, &state.entries);
+        if state.inverted {
             !in_list
         } else {
             in_list
@@ -190,15 +198,16 @@ impl AdblockManager {
         let state = self.inner.load();
 
         // Allowlist check
-        if !state.allowlist.is_empty() || state.allowlist_inverted {
+        let allowlist = self.allowlist.load();
+        if !allowlist.entries.is_empty() || allowlist.inverted {
             let target = if !source_host.is_empty() {
                 source_host
             } else {
                 req_host
             };
-            let in_list = Self::host_matches_allowlist(target, &state.allowlist)
-                || Self::host_matches_allowlist(req_host, &state.allowlist);
-            let skip = if state.allowlist_inverted {
+            let in_list = Self::host_matches_allowlist(target, &allowlist.entries)
+                || Self::host_matches_allowlist(req_host, &allowlist.entries);
+            let skip = if allowlist.inverted {
                 !in_list
             } else {
                 in_list
