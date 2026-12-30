@@ -1,4 +1,9 @@
-param([ValidateRange(1,30)][int]$Minutes = 10, [switch]$Release)
+param(
+    [ValidateRange(1,30)][int]$Minutes = 10,
+    [switch]$Release,
+    [ValidateSet('http','mixed')][string]$Scenario = 'http',
+    [ValidateRange(1,360)][int]$Rounds
+)
 $ErrorActionPreference = 'Stop'
 
 function Get-CommandFirstLine {
@@ -57,6 +62,16 @@ function Get-PropValue {
     return $prop.Value
 }
 
+function Test-NonNegativeNumber {
+    param($Value)
+    if ($null -eq $Value) { return $false }
+    if (!($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal])) {
+        return $false
+    }
+    $num = [double]$Value
+    return (![double]::IsNaN($num) -and ![double]::IsInfinity($num) -and $num -ge 0)
+}
+
 $root = Split-Path $PSScriptRoot
 $manifest = Join-Path $root 'src-tauri/Cargo.toml'
 $build = @('test','--manifest-path',$manifest,'--lib','--offline','--locked','--no-run','--message-format=json')
@@ -91,14 +106,19 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
     $csvParams['NoTypeInformation'] = $true
 }
 
-$rounds = 12 * $Minutes
+$scenarioKey = $Scenario.ToLowerInvariant()
+$roundsOverride = $PSBoundParameters.ContainsKey('Rounds')
+$totalRounds = if ($roundsOverride) { $Rounds } else { 12 * $Minutes }
+$requestsPerRound = if ($scenarioKey -eq 'mixed') { 513 } else { 512 }
+$logsPerRound = if ($scenarioKey -eq 'mixed') { 514 } else { 512 }
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = $exe
 $start.WorkingDirectory = Split-Path $manifest
 $start.Arguments = '--ignored --exact proxy::mitm::tests::perf_proxy_loopback --nocapture --test-threads=1'
 $start.UseShellExecute = $false
 $start.RedirectStandardError = $true
-$start.EnvironmentVariables['ADGOD_SOAK_ROUNDS'] = "$rounds"
+$start.EnvironmentVariables['ADGOD_SOAK_ROUNDS'] = "$totalRounds"
+$start.EnvironmentVariables['ADGOD_SOAK_SCENARIO'] = $scenarioKey
 
 $startedAt = [DateTimeOffset]::UtcNow
 $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -113,41 +133,70 @@ try {
         if (!$line.StartsWith('sample ')) { Write-Host $line; continue }
         $s = ConvertFrom-Json $line.Substring(7)
         $n++
-        if ($s.round -ne $n -or $s.requests -ne 512*$n -or $s.logs -ne $s.requests) { throw 'Sample mismatch' }
+        $p50Us = Get-PropValue $s 'p50_us'
+        $p95Us = Get-PropValue $s 'p95_us'
+        $p99Us = Get-PropValue $s 'p99_us'
+        $sseFirstUs = Get-PropValue $s 'sse_first_us'
+        $sseTotalUs = Get-PropValue $s 'sse_total_us'
+        $socks5Us = Get-PropValue $s 'socks5_us'
+        $sampleScenario = Get-PropValue $s 'scenario'
+        if ($null -eq $sampleScenario -or "$sampleScenario".ToLowerInvariant() -ne $scenarioKey) {
+            throw "Sample scenario mismatch: expected $scenarioKey, got $sampleScenario"
+        }
+        if ($s.round -ne $n -or $s.requests -ne ($requestsPerRound * $n) -or $s.logs -ne ($logsPerRound * $n)) {
+            throw 'Sample mismatch'
+        }
+        if (!(Test-NonNegativeNumber $p50Us) -or !(Test-NonNegativeNumber $p95Us) -or !(Test-NonNegativeNumber $p99Us) -or [double]$p95Us -lt [double]$p50Us -or [double]$p99Us -lt [double]$p95Us) {
+            throw 'Sample latency mismatch'
+        }
+        if ($scenarioKey -eq 'mixed') {
+            if (!(Test-NonNegativeNumber $sseFirstUs) -or !(Test-NonNegativeNumber $sseTotalUs) -or !(Test-NonNegativeNumber $socks5Us) -or [double]$sseTotalUs -lt [double]$sseFirstUs) {
+                throw 'Mixed sample metric mismatch'
+            }
+        } elseif ($null -ne $sseFirstUs -or $null -ne $sseTotalUs -or $null -ne $socks5Us) {
+            throw 'Unexpected mixed sample metrics'
+        }
         $logBus = Get-PropValue $s 'log_bus'
         $statsDb = Get-PropValue $s 'stats_db'
         $proc.Refresh()
-        [pscustomobject]@{
+        $row = [ordered]@{
             seconds                 = [math]::Round($clock.Elapsed.TotalSeconds, 3)
             round                   = $n
             requests                = $s.requests
             logs                    = $s.logs
             burstRps                = $s.burst_rps
-            p50us                   = $s.p50_us
-            p99us                   = $s.p99_us
-            workingSet              = $proc.WorkingSet64
-            privateBytes            = $proc.PrivateMemorySize64
-            handles                 = $proc.HandleCount
-            threads                 = $proc.Threads.Count
-            cpuMs                   = $proc.TotalProcessorTime.TotalMilliseconds
-            dbBytes                 = $s.db
-            walBytes                = $s.wal
-            shmBytes                = Get-PropValue $s 'shm'
-            logBusPendingLen        = Get-PropValue $logBus 'pendingLen'
-            logBusPendingHighWater  = Get-PropValue $logBus 'pendingHighWater'
-            logBusDroppedPending    = Get-PropValue $logBus 'droppedPending'
-            logBusEvictedHistory    = Get-PropValue $logBus 'evictedHistory'
-            statsDbPendingLen       = Get-PropValue $statsDb 'pendingLen'
-            statsDbPendingHighWater = Get-PropValue $statsDb 'pendingHighWater'
-            statsDbDroppedPending   = Get-PropValue $statsDb 'droppedPending'
-            statsDbDroppedRequeue   = Get-PropValue $statsDb 'droppedRequeue'
-            statsDbFlushCommits     = Get-PropValue $statsDb 'flushCommits'
-            statsDbFlushFailures    = Get-PropValue $statsDb 'flushFailures'
-        } | Export-Csv @csvParams
+            p50us                   = $p50Us
+            p95us                   = $p95Us
+            p99us                   = $p99Us
+        }
+        if ($scenarioKey -eq 'mixed') {
+            $row['sseFirstUs'] = $sseFirstUs
+            $row['sseTotalUs'] = $sseTotalUs
+            $row['socks5Us'] = $socks5Us
+        }
+        $row['workingSet'] = $proc.WorkingSet64
+        $row['privateBytes'] = $proc.PrivateMemorySize64
+        $row['handles'] = $proc.HandleCount
+        $row['threads'] = $proc.Threads.Count
+        $row['cpuMs'] = $proc.TotalProcessorTime.TotalMilliseconds
+        $row['dbBytes'] = $s.db
+        $row['walBytes'] = $s.wal
+        $row['shmBytes'] = Get-PropValue $s 'shm'
+        $row['logBusPendingLen'] = Get-PropValue $logBus 'pendingLen'
+        $row['logBusPendingHighWater'] = Get-PropValue $logBus 'pendingHighWater'
+        $row['logBusDroppedPending'] = Get-PropValue $logBus 'droppedPending'
+        $row['logBusEvictedHistory'] = Get-PropValue $logBus 'evictedHistory'
+        $row['statsDbPendingLen'] = Get-PropValue $statsDb 'pendingLen'
+        $row['statsDbPendingHighWater'] = Get-PropValue $statsDb 'pendingHighWater'
+        $row['statsDbDroppedPending'] = Get-PropValue $statsDb 'droppedPending'
+        $row['statsDbDroppedRequeue'] = Get-PropValue $statsDb 'droppedRequeue'
+        $row['statsDbFlushCommits'] = Get-PropValue $statsDb 'flushCommits'
+        $row['statsDbFlushFailures'] = Get-PropValue $statsDb 'flushFailures'
+        [pscustomobject]$row | Export-Csv @csvParams
     }
     $proc.WaitForExit()
     $exitCode = $proc.ExitCode
-    if ($exitCode -ne 0 -or $n -ne $rounds) { throw "Incomplete run: $n/$rounds" }
+    if ($exitCode -ne 0 -or $n -ne $totalRounds) { throw "Incomplete run: $n/$totalRounds" }
     $runStatus = 'passed'
 } catch {
     $runError = $_.Exception.Message
@@ -162,6 +211,7 @@ try {
     $finishedAt = [DateTimeOffset]::UtcNow
     $meta = [ordered]@{
         schemaVersion = 1
+        scenario      = $scenarioKey
         version = [ordered]@{
             app               = $appVersion
             gitCommit         = $gitCommit
@@ -181,8 +231,8 @@ try {
             testArguments = $start.Arguments
         }
         rounds = [ordered]@{
-            minutes   = $Minutes
-            expected  = $rounds
+            minutes   = if ($roundsOverride) { $null } else { $Minutes }
+            expected  = $totalRounds
             completed = $n
         }
         result = [ordered]@{
@@ -201,14 +251,15 @@ try {
 }
 Write-Output $csv
 $samples = @(Import-Csv $csv)
-$samples | Select-Object -Index @(0, [math]::Min(24,$rounds-1), ($rounds-1)) | Format-List
+$summaryIndexes = @(@(0, [math]::Min(24,$totalRounds-1), ($totalRounds-1)) | Select-Object -Unique)
+$samples | Select-Object -Index $summaryIndexes | Format-List
 $measureProps = [Collections.Generic.List[string]]::new()
-foreach ($p in @('workingSet','privateBytes','handles','threads','walBytes','p99us')) {
+foreach ($p in @('workingSet','privateBytes','handles','threads','walBytes','p95us','p99us')) {
     $measureProps.Add($p)
 }
 if ($samples.Count -gt 0) {
-    foreach ($p in @('shmBytes','logBusPendingHighWater','logBusDroppedPending','logBusEvictedHistory','statsDbPendingHighWater','statsDbDroppedPending','statsDbDroppedRequeue','statsDbFlushCommits','statsDbFlushFailures')) {
-        if ('' -ne "$($samples[0].$p)") { $measureProps.Add($p) }
+    foreach ($p in @('sseFirstUs','sseTotalUs','socks5Us','shmBytes','logBusPendingHighWater','logBusDroppedPending','logBusEvictedHistory','statsDbPendingHighWater','statsDbDroppedPending','statsDbDroppedRequeue','statsDbFlushCommits','statsDbFlushFailures')) {
+        if ('' -ne "$(Get-PropValue $samples[0] $p)") { $measureProps.Add($p) }
     }
 }
 $samples | Measure-Object -Property $measureProps.ToArray() -Minimum -Maximum | Format-Table Property,Minimum,Maximum

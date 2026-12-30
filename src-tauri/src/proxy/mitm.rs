@@ -934,9 +934,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "offline HTTP proxy throughput benchmark"]
+    #[ignore = "offline HTTP or mixed proxy soak"]
     async fn perf_proxy_loopback() {
         run_loopback(true).await;
+    }
+
+    async fn mixed_probes(
+        client: &reqwest::Client,
+        socks: &reqwest::Client,
+        port: u16,
+        round: usize,
+    ) -> (u128, u128, u128) {
+        let sse = async {
+            let start = Instant::now();
+            let mut response = client.get(format!("http://127.0.0.1:{port}/slow-stream"))
+                .timeout(Duration::from_secs(45)).send().await.unwrap().error_for_status().unwrap();
+            assert_eq!(response.headers()["content-type"], "text/event-stream");
+            let mut prefix = Vec::new();
+            while prefix.len() < 5 {
+                prefix.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+            }
+            assert_eq!(prefix, b"first");
+            let first = start.elapsed();
+            assert_eq!(response.bytes().await.unwrap(), "second");
+            let total = start.elapsed();
+            assert!(total - first >= Duration::from_millis(100), "SSE flush delayed");
+            (first.as_micros(), total.as_micros())
+        };
+        let tunnel = async {
+            let start = Instant::now();
+            let body = socks.get(format!("http://127.0.0.1:{port}/tunnel/{round}"))
+                .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+            assert!(body.contains(&format!("OK:/tunnel/{round}</body>")));
+            start.elapsed().as_micros()
+        };
+        let ((first, total), socks_us) = tokio::join!(sse, tunnel);
+        (first, total, socks_us)
     }
 
     async fn run_loopback(benchmark: bool) {
@@ -1155,7 +1188,6 @@ mod tests {
         let proxy_port = probe.local_addr().unwrap().port();
         drop(probe);
 
-        ca.set_installed_for_test(true);
         let ca_for_test = ca.clone();
         let server = ProxyServer::new(ctx.clone(), ca);
         server
@@ -1185,6 +1217,15 @@ mod tests {
             let rounds = std::env::var("ADGOD_SOAK_ROUNDS")
                 .map(|s| s.parse::<usize>().expect("invalid soak rounds")).unwrap_or(1);
             assert!((1..=360).contains(&rounds));
+            let scenario = std::env::var("ADGOD_SOAK_SCENARIO").unwrap_or_else(|_| "http".into());
+            assert!(matches!(scenario.as_str(), "http" | "mixed"));
+            let socks = (scenario == "mixed").then(|| {
+                reqwest::Client::builder()
+                    .proxy(reqwest::Proxy::all(format!("socks5://127.0.0.1:{proxy_port}")).unwrap())
+                    .pool_max_idle_per_host(0) // One tunnel and one log per round.
+                    .timeout(Duration::from_secs(10))
+                    .build().unwrap()
+            });
             let mut cadence = tokio::time::interval(Duration::from_secs(5));
             cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut drained = 0;
@@ -1203,15 +1244,25 @@ mod tests {
                         sent.elapsed()
                     }
                 }).buffer_unordered(16).collect::<Vec<_>>();
-                let mut times = tokio::time::timeout(Duration::from_secs(60), requests).await.unwrap();
-                let elapsed = start.elapsed();
+                let burst = async { (requests.await, start.elapsed()) };
+                let ((mut times, elapsed), extra) = tokio::time::timeout(Duration::from_secs(60), async {
+                    if let Some(socks) = &socks {
+                        let probes = mixed_probes(&client, socks, mock_port, round);
+                        let (result, metrics) = tokio::join!(burst, probes);
+                        (result, Some(metrics))
+                    } else {
+                        (burst.await, None)
+                    }
+                }).await.expect("soak round stalled");
                 times.sort_unstable();
                 assert_eq!(times.len(), 512);
                 if round % 60 == 0 { stats_db.compact_history().unwrap(); }
                 let total = stats_db.query_bundle("all").overview.total_requests;
-                assert_eq!(total, (512 * round) as u64);
+                let mixed_rounds = if socks.is_some() { round } else { 0 };
+                assert_eq!(total, (512 * round + mixed_rounds) as u64);
                 drained += log_bus.drain_pending().len();
-                assert_eq!(drained, 512 * round);
+                // SSE contributes a stat and a log; allowed SOCKS5 only adds a log.
+                assert_eq!(drained, 512 * round + 2 * mixed_rounds);
                 let log_metrics = log_bus.metrics();
                 let db_metrics = stats_db.metrics();
                 for metrics in [&log_metrics, &db_metrics] {
@@ -1226,7 +1277,10 @@ mod tests {
                     "log_bus": log_metrics, "stats_db": db_metrics, "shm": size("stats.db-shm"),
                     "db": size("stats.db"), "wal": size("stats.db-wal"),
                     "burst_rps": 512.0 / elapsed.as_secs_f64(),
-                    "p50_us": times[255].as_micros(), "p99_us": times[506].as_micros()
+                    "scenario": scenario, "sse_first_us": extra.map(|m| m.0),
+                    "sse_total_us": extra.map(|m| m.1), "socks5_us": extra.map(|m| m.2),
+                    "p50_us": times[255].as_micros(), "p95_us": times[486].as_micros(),
+                    "p99_us": times[506].as_micros()
                 }));
             }
             if rounds > 1 { cadence.tick().await; }
