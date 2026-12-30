@@ -2,7 +2,7 @@
 
 按版本记录面向用户的变化、升级注意事项和已知限制。安装和网络恢复步骤见 [README](README.md)。
 
-## [Unreleased]
+## [1.2.0] — 2026-12-31
 
 ### 新增
 
@@ -65,5 +65,6 @@
 - 提供本地代理、DNS 过滤、可选 HTTPS 解密、自定义规则、订阅、白名单、过滤日志和统计。
 - 桌面端首次启动时为当前用户注册 Native Messaging Host。
 
+[1.2.0]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.2.0
 [1.1.0]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.1.0
 [1.0.0]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.0.0
