@@ -574,6 +574,65 @@ mod tests {
     }
 
     #[test]
+    fn compact_rollback_on_domain_delete_failure_and_retry() {
+        let db = StatsDb::open(Path::new(":memory:")).unwrap();
+        for (hour, kind, bytes) in [
+            (280, StatKind::AdBlocked, 10),
+            (281, StatKind::Allowed, 20),
+        ] {
+            db.record(kind, "c", "d", "a", "p", "example.test", bytes);
+            db.pending.lock().unwrap().last_mut().unwrap().bucket_hour = hour;
+        }
+        db.flush_pending();
+
+        let snapshot = || -> [Vec<(i64, i64, i64, i64)>; 4] {
+            let conn = db.conn.lock().unwrap();
+            let read = |sql: &str| -> Vec<(i64, i64, i64, i64)> {
+                let mut stmt = conn.prepare(sql).unwrap();
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            [
+                read("SELECT bucket_hour, total_requests, ads_blocked + trackers_blocked + threats_blocked + dns_blocked, bytes_saved FROM hourly_stats ORDER BY bucket_hour"),
+                read("SELECT bucket_hour, total_requests, blocked_requests, bytes_saved FROM company_stats ORDER BY bucket_hour"),
+                read("SELECT bucket_hour, total_requests, blocked_requests, bytes_saved FROM app_stats ORDER BY bucket_hour"),
+                read("SELECT bucket_hour, total_requests, blocked_requests, bytes_saved FROM domain_stats ORDER BY bucket_hour"),
+            ]
+        };
+
+        let before = std::array::from_fn(|_| vec![(280, 1, 1, 10), (281, 1, 0, 20)]);
+        assert_eq!(snapshot(), before);
+        let version_before = db.data_version();
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_domain_delete BEFORE DELETE ON domain_stats \
+                 BEGIN SELECT RAISE(ABORT, 'test delete failure'); END;",
+            )
+            .unwrap();
+        assert!(db.compact_at(1000).is_err());
+        assert_eq!(snapshot(), before);
+        assert_eq!(db.data_version(), version_before);
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_domain_delete")
+            .unwrap();
+        db.compact_at(1000).unwrap();
+        let after = std::array::from_fn(|_| vec![(0, 1, 1, 10), (281, 1, 0, 20)]);
+        assert_eq!(snapshot(), after);
+        assert_eq!(db.data_version(), version_before + 1);
+
+        db.compact_at(1000).unwrap();
+        assert_eq!(snapshot(), after);
+    }
+
+    #[test]
     fn failed_batch_rolls_back_and_shutdown_retries_during_backoff() {
         let db = StatsDb::open(Path::new(":memory:")).unwrap();
         db.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_domain BEFORE INSERT ON domain_stats BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
