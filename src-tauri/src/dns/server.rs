@@ -544,6 +544,11 @@ impl DnsService {
                 Ok(ips)
             };
         }
+        let _request_permit = self
+            .request_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "DNS resolver is busy".to_string())?;
         let generation = self.cache.generation();
         if let Some((server, _, cache_enabled, active, proxy_url)) = self.current_server() {
             if active {
