@@ -878,6 +878,16 @@ mod tests {
 
     #[tokio::test]
     async fn local_loopback_proxy_blocks_ads_injects_html_and_logs_stats() {
+        run_loopback(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "offline HTTP proxy throughput benchmark"]
+    async fn perf_proxy_loopback() {
+        run_loopback(true).await;
+    }
+
+    async fn run_loopback(benchmark: bool) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tmp = std::env::temp_dir().join(format!("adgod_proxy_e2e_{}", Uuid::new_v4()));
         fs::create_dir_all(tmp.join("filters")).unwrap();
@@ -887,7 +897,7 @@ mod tests {
         let mock_port = mock_listener.local_addr().unwrap().port();
         let gate = Arc::new(tokio::sync::Notify::new());
         let origin_gate = gate.clone();
-        tokio::spawn(async move {
+        let origin = tokio::spawn(async move {
             loop {
                 if let Ok((stream, _)) = mock_listener.accept().await {
                     let origin_gate = origin_gate.clone();
@@ -1117,6 +1127,37 @@ mod tests {
             .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{proxy_port}")).unwrap())
             .build()
             .unwrap();
+
+        if benchmark {
+            use futures_util::{stream, StreamExt};
+            use std::time::Instant;
+            let start = Instant::now();
+            let requests = stream::iter(0..512).map(|i| {
+                let client = client.clone();
+                async move {
+                    let path = format!("/bench/{i}");
+                    let sent = Instant::now();
+                    let body = client.get(format!("http://127.0.0.1:{mock_port}{path}"))
+                        .timeout(Duration::from_secs(10)).send().await.unwrap()
+                        .error_for_status().unwrap().text().await.unwrap();
+                    assert!(body.contains(&format!("OK:{path}</body>")));
+                    sent.elapsed()
+                }
+            }).buffer_unordered(16).collect::<Vec<_>>();
+            let mut times = tokio::time::timeout(Duration::from_secs(60), requests).await.unwrap();
+            let elapsed = start.elapsed();
+            times.sort_unstable();
+            assert_eq!(times.len(), 512);
+            assert_eq!(stats_db.query_bundle("24h").overview.total_requests, 512);
+            eprintln!("HTTP loopback n=512 concurrency=16 elapsed={elapsed:?} rps={:.1} p50={:?} p99={:?}",
+                512.0 / elapsed.as_secs_f64(), times[255], times[506]);
+            server.stop();
+            origin.abort();
+            let _ = origin.await;
+            drop((client, server, ctx, stats_db));
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
 
         // Test A: Ad URL blocked
         let ad_resp = client
