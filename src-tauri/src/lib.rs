@@ -334,6 +334,8 @@ pub fn run() {
             let stats_db = state_for_setup.stats_db.clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick_count: u64 = 0;
+                let mut last_stats_revision = 0;
+                let mut last_stats_key: Option<(u64, i64)> = None;
                 loop {
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     let batch = log_bus.drain_pending();
@@ -343,9 +345,15 @@ pub fn run() {
                     // Flush low-volume traffic as well; high-volume traffic flushes at the batch threshold.
                     stats_db.flush_pending();
                     tick_count += 1;
-                    if tick_count % 14 == 0 {
-                        let stats = stats_db.query_bundle("24h");
-                        let _ = app_emit.emit("stats-tick", &stats);
+                    let stats_revision = stats_db.revision();
+                    let current_hour = chrono::Utc::now().timestamp() / 3600;
+                    if tick_count % 14 == 0 && (stats_revision != last_stats_revision || last_stats_key.is_none_or(|(_, hour)| hour != current_hour)) {
+                        let db = stats_db.clone();
+                        if let Ok(stats) = tokio::task::spawn_blocking(move || db.query_bundle("24h")).await {
+                            let _ = app_emit.emit("stats-tick", &stats);
+                        }
+                        last_stats_revision = stats_revision;
+                        last_stats_key = Some((stats_db.data_version(), current_hour));
                     }
                 }
             });

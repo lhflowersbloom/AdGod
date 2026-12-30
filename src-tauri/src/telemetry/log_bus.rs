@@ -97,6 +97,7 @@ struct LogBusMetrics {
     pending_high_water: AtomicUsize,
     dropped_pending: AtomicU64,
     evicted_history: AtomicU64,
+    revision: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -122,6 +123,7 @@ impl LogBus {
     }
 
     pub fn push(&self, event: FilterLogEvent) {
+        self.metrics.revision.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut hist) = self.history.lock() {
             if hist.len() >= MAX_LOG_ENTRIES {
                 hist.pop_back();
@@ -180,6 +182,10 @@ impl LogBus {
             "droppedPending": self.metrics.dropped_pending.load(Ordering::Relaxed),
             "evictedHistory": self.metrics.evicted_history.load(Ordering::Relaxed),
         })
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.metrics.revision.load(Ordering::Relaxed)
     }
 }
 

@@ -100,6 +100,8 @@ struct StatsDbMetrics {
     dropped_requeue: AtomicU64,
     flush_commits: AtomicU64,
     flush_failures: AtomicU64,
+    revision: AtomicU64,
+    data_version: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -174,7 +176,16 @@ impl StatsDb {
             "droppedRequeue": self.metrics.dropped_requeue.load(Ordering::Relaxed),
             "flushCommits": self.metrics.flush_commits.load(Ordering::Relaxed),
             "flushFailures": self.metrics.flush_failures.load(Ordering::Relaxed),
+            "dataVersion": self.metrics.data_version.load(Ordering::Acquire),
         })
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.metrics.revision.load(Ordering::Relaxed)
+    }
+
+    pub fn data_version(&self) -> u64 {
+        self.metrics.data_version.load(Ordering::Acquire)
     }
 
     #[expect(clippy::too_many_arguments, reason = "preserve the existing borrowed statistics API")]
@@ -188,6 +199,7 @@ impl StatsDb {
         domain: &str,
         bytes_saved: u64,
     ) {
+        self.metrics.revision.fetch_add(1, Ordering::Relaxed);
         let item = PendingStat {
             bucket_hour: Utc::now().timestamp() / 3600,
             kind,
@@ -289,6 +301,7 @@ impl StatsDb {
             self.schedule_retry();
         } else {
             self.metrics.flush_commits.fetch_add(1, Ordering::Relaxed);
+            self.metrics.data_version.fetch_add(1, Ordering::Release);
             if let Ok(mut next) = self.next_retry_at.lock() { *next = None; }
             if let Ok(mut delay) = self.retry_delay.lock() { *delay = Duration::from_secs(1); }
         }
@@ -344,7 +357,11 @@ impl StatsDb {
                     bytes_saved=bytes_saved+excluded.bytes_saved{update}"), [cutoff])?;
             tx.execute(&format!("DELETE FROM {table} WHERE bucket_hour > 0 AND bucket_hour < ?1"), [cutoff])?;
         }
-        tx.commit()
+        let result = tx.commit();
+        if result.is_ok() {
+            self.metrics.data_version.fetch_add(1, Ordering::Release);
+        }
+        result
     }
 
     fn requeue(&self, mut batch: Vec<PendingStat>) {
@@ -514,6 +531,7 @@ impl StatsDb {
             }
             pending.clear();
             self.metrics.pending_len.store(0, Ordering::Relaxed);
+            self.metrics.data_version.fetch_add(1, Ordering::Release);
             *self.next_retry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.retry_delay.lock().unwrap_or_else(|e| e.into_inner()) = Duration::from_secs(1);
         }
