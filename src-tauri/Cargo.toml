@@ -82,3 +82,7 @@ strip = false
 lto = false
 codegen-units = 16
 opt-level = 3
+
+[[bench]]
+name = "perf_large_rules"
+harness = false

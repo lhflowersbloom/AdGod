@@ -376,35 +376,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "offline synthetic benchmark"]
-    fn perf_large_rules() {
-        use std::time::Instant;
-        let mut cfg = AppSettings::default();
-        cfg.ad_blocker.subscriptions.clear();
-        cfg.ad_blocker.user_rules = (0..100_000).map(|i| UserRuleEntry {
-            id: i.to_string(), rule: format!("||ad{i}.example.test^"), enabled: true, comment: None,
-        }).collect();
-        let start = Instant::now();
-        let engine = AdblockManager::new_fast(&cfg);
-        let compile = start.elapsed();
-        assert_eq!(engine.total_rules(), 100_000);
-        let mut times = Vec::with_capacity(100_000);
-        let start = Instant::now();
-        for i in 0..100_000 {
-            let blocked = i % 2 == 0;
-            let host = if blocked { format!("ad{i}.example.test") } else { format!("ok{i}.example.test") };
-            let url = format!("https://{host}/script.js");
-            let t = Instant::now();
-            let decision = engine.check_request(&url, "https://page.test/", "script", "GET", "page.test", &host);
-            times.push(t.elapsed());
-            assert_eq!(decision.blocked, blocked, "{host}");
-        }
-        let elapsed = start.elapsed();
-        times.sort_unstable();
-        eprintln!("100k rules compile={compile:?} 100k requests wall={elapsed:?} qps={:.0} p50={:?} p99={:?}", 100000.0/elapsed.as_secs_f64(),times[49999],times[98999]);
-    }
-
-    #[test]
     fn site_ad_containers_are_scoped_to_the_expected_host() {
         let manager = AdblockManager::new_fast(&AppSettings::default());
         for (host, marker) in [
