@@ -69,7 +69,7 @@ pub fn run() {
         native_bridge::run_native_host();
         return;
     }
-    // Install rustls ring crypto provider before any TLS operation
+    // Install the rustls AWS-LC provider before any TLS operation.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let _ = tracing_subscriber::fmt()
@@ -207,7 +207,7 @@ pub fn run() {
                     }
                     "quit" => {
                         let st = app.state::<AppState>();
-                        st.stats_db.flush_pending();
+                        st.stats_db.flush_pending_force();
                         let _ = win_proxy::restore_system_proxy(&st.data_dir);
                         app.exit(0);
                     }
@@ -421,10 +421,10 @@ pub fn run() {
         if let RunEvent::Exit = event {
             state_for_exit.bridge.stop();
             state_for_exit.proxy.stop();
-            state_for_exit.stats_db.flush_pending();
             let _ = win_proxy::restore_system_proxy(&state_for_exit.data_dir);
             state_for_exit.reconcile_system_dns();
             state_for_exit.dns.stop_listener();
+            state_for_exit.stats_db.flush_pending_force();
         }
     });
 }

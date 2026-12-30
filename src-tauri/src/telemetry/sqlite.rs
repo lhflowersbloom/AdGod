@@ -188,11 +188,22 @@ impl StatsDb {
     }
 
     pub fn flush_pending(&self) {
+        self.flush_pending_with_policy(false);
+    }
+
+    pub fn flush_pending_force(&self) {
+        self.flush_pending_with_policy(true);
+    }
+
+    fn flush_pending_with_policy(&self, force: bool) {
         let Ok(_flush_guard) = self.flush_lock.lock() else {
             return;
         };
-        if let Ok(next) = self.next_retry_at.lock() {
-            if next.is_some_and(|at| at > std::time::Instant::now()) { return; }
+        if !force {
+            let next = self.next_retry_at.lock().unwrap_or_else(|e| e.into_inner());
+            if next.is_some_and(|at| at > std::time::Instant::now()) {
+                return;
+            }
         }
         let batch = if let Ok(mut pending) = self.pending.lock() {
             if pending.is_empty() {
@@ -251,15 +262,20 @@ impl StatsDb {
         *delay = (*delay * 2).min(Duration::from_secs(30));
     }
 
-    // Only the all-time ranking reads bucket 0. Keep the hourly timeline intact.
+    // Bucket 0 contributes to all-time totals and rankings, never to the timeline.
     pub fn compact_history(&self) -> rusqlite::Result<()> {
-        let cutoff = Utc::now().timestamp() / 3600 - RETENTION_HOURS + 1;
+        self.compact_at(Utc::now().timestamp() / 3600)
+    }
+
+    fn compact_at(&self, now_hour: i64) -> rusqlite::Result<()> {
+        let cutoff = now_hour - RETENTION_HOURS + 1;
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO hourly_stats (bucket_hour,total_requests,ads_blocked,trackers_blocked,threats_blocked,dns_blocked,bytes_saved)
              SELECT 0,COALESCE(SUM(total_requests),0),COALESCE(SUM(ads_blocked),0),COALESCE(SUM(trackers_blocked),0),COALESCE(SUM(threats_blocked),0),COALESCE(SUM(dns_blocked),0),COALESCE(SUM(bytes_saved),0)
              FROM hourly_stats WHERE bucket_hour > 0 AND bucket_hour < ?1
+             HAVING COUNT(*) > 0
              ON CONFLICT(bucket_hour) DO UPDATE SET
                total_requests=total_requests+excluded.total_requests,
                ads_blocked=ads_blocked+excluded.ads_blocked,
@@ -346,7 +362,9 @@ impl StatsDb {
                         threats_blocked += p.threats_blocked;
                         dns_blocked += p.dns_blocked;
                         bytes_saved += p.bytes_saved;
-                        timeline.push(p);
+                        if p.bucket_hour > 0 {
+                            timeline.push(p);
+                        }
                     }
                 }
             }
@@ -426,8 +444,8 @@ impl StatsDb {
         let Ok(_flush_guard) = self.flush_lock.lock() else {
             return;
         };
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut conn) = self.conn.lock() {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let result = conn.transaction().and_then(|tx| {
                 tx.execute_batch(
                 "DELETE FROM hourly_stats;
@@ -442,8 +460,8 @@ impl StatsDb {
                 return;
             }
             pending.clear();
-            *self.next_retry_at.lock().unwrap() = None;
-            *self.retry_delay.lock().unwrap() = Duration::from_secs(1);
+            *self.next_retry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.retry_delay.lock().unwrap_or_else(|e| e.into_inner()) = Duration::from_secs(1);
         }
     }
 }
@@ -456,6 +474,77 @@ mod tests {
     fn test_db() -> (StatsDb, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("adgod_stats_{}.db", Uuid::new_v4()));
         (StatsDb::open(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn empty_maintenance_and_exact_retention_boundary() {
+        let db = StatsDb::open(Path::new(":memory:")).unwrap();
+        db.compact_at(1000).unwrap();
+        let hours = || {
+            let conn = db.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT bucket_hour FROM hourly_stats ORDER BY bucket_hour").unwrap();
+            let rows = stmt.query_map([], |row| row.get::<_, i64>(0)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert!(hours().is_empty());
+        for hour in [280, 281] {
+            db.record(StatKind::Allowed, "c", "d", "a", "p", "example.test", 0);
+            db.pending.lock().unwrap().last_mut().unwrap().bucket_hour = hour;
+        }
+        db.flush_pending();
+        db.compact_at(1000).unwrap();
+        db.compact_at(1000).unwrap();
+        assert_eq!(hours(), [0, 281]);
+        let overview = db.query_bundle("all").overview;
+        assert_eq!(overview.total_requests, 2);
+        assert_eq!(overview.timeline.len(), 1);
+        assert_eq!(overview.timeline[0].bucket_hour, 281);
+    }
+
+    #[test]
+    fn failed_batch_rolls_back_and_shutdown_retries_during_backoff() {
+        let db = StatsDb::open(Path::new(":memory:")).unwrap();
+        db.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_domain BEFORE INSERT ON domain_stats BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+        db.record(StatKind::AdBlocked, "c", "d", "a", "p", "example.test", 42);
+        db.flush_pending();
+        assert!(db.next_retry_at.lock().unwrap().is_some());
+        assert_eq!(db.pending.lock().unwrap().len(), 1);
+        db.conn.lock().unwrap().execute_batch("DROP TRIGGER fail_domain").unwrap();
+        *db.next_retry_at.lock().unwrap() = Some(std::time::Instant::now() + Duration::from_secs(30));
+        assert_eq!(db.query_bundle("all").overview.total_requests, 0);
+        db.flush_pending_force();
+        assert!(db.next_retry_at.lock().unwrap().is_none());
+        assert!(db.pending.lock().unwrap().is_empty());
+        let b = db.query_bundle("all");
+        assert_eq!(b.overview.total_requests, 1);
+        assert_eq!(b.apps[0].bytes_saved, 42);
+        assert_eq!(b.companies[0].blocked_requests, 1);
+        assert_eq!(b.domains[0].total_requests, 1);
+    }
+
+    #[test]
+    fn retry_backoff_caps_and_requeue_preserves_oldest_records() {
+        let db = StatsDb::open(Path::new(":memory:")).unwrap();
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            db.schedule_retry();
+            assert_eq!(*db.retry_delay.lock().unwrap(), Duration::from_secs(seconds));
+        }
+        db.record(StatKind::Allowed, "c", "d", "a", "p", "old.test", 0);
+        let batch = std::mem::take(&mut *db.pending.lock().unwrap());
+        for _ in 0..=MAX_PENDING_STATS {
+            db.record(StatKind::Allowed, "c", "d", "a", "p", "new.test", 0);
+        }
+        assert_eq!(db.pending.lock().unwrap().len(), MAX_PENDING_STATS);
+        db.requeue(batch);
+        {
+            let pending = db.pending.lock().unwrap();
+            assert_eq!(pending.len(), MAX_PENDING_STATS);
+            assert_eq!(pending[0].domain, "old.test");
+        }
+        db.clear();
+        assert!(db.pending.lock().unwrap().is_empty());
+        assert!(db.next_retry_at.lock().unwrap().is_none());
+        assert_eq!(*db.retry_delay.lock().unwrap(), Duration::from_secs(1));
     }
 
     #[test]
