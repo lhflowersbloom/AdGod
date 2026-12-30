@@ -258,7 +258,7 @@ impl StatsDb {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO hourly_stats (bucket_hour,total_requests,ads_blocked,trackers_blocked,threats_blocked,dns_blocked,bytes_saved)
-             SELECT 0,SUM(total_requests),SUM(ads_blocked),SUM(trackers_blocked),SUM(threats_blocked),SUM(dns_blocked),SUM(bytes_saved)
+             SELECT 0,COALESCE(SUM(total_requests),0),COALESCE(SUM(ads_blocked),0),COALESCE(SUM(trackers_blocked),0),COALESCE(SUM(threats_blocked),0),COALESCE(SUM(dns_blocked),0),COALESCE(SUM(bytes_saved),0)
              FROM hourly_stats WHERE bucket_hour > 0 AND bucket_hour < ?1
              ON CONFLICT(bucket_hour) DO UPDATE SET
                total_requests=total_requests+excluded.total_requests,

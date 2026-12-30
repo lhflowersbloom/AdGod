@@ -878,7 +878,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_loopback_proxy_blocks_ads_injects_html_and_logs_stats() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tmp = std::env::temp_dir().join(format!("adgod_proxy_e2e_{}", Uuid::new_v4()));
         fs::create_dir_all(tmp.join("filters")).unwrap();
 
@@ -1258,7 +1258,11 @@ mod tests {
         let mut connect_head = vec![0u8; 512];
         let head_len = tls_probe.read(&mut connect_head).await.unwrap();
         assert!(String::from_utf8_lossy(&connect_head[..head_len]).contains("200"));
-        let client_tls = rustls::ClientConfig::builder()
+        let client_tls = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default().unwrap().clone(),
+        )
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls));
@@ -1381,7 +1385,7 @@ mod tests {
 
     #[tokio::test]
     async fn chains_through_upstream_proxy_and_accepts_socks5_inbound() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tmp = std::env::temp_dir().join(format!("adgod_chain_e2e_{}", Uuid::new_v4()));
         fs::create_dir_all(tmp.join("filters")).unwrap();
 

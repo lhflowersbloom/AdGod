@@ -70,7 +70,7 @@ pub fn run() {
         return;
     }
     // Install rustls ring crypto provider before any TLS operation
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter("adgod_lib=info,warn")

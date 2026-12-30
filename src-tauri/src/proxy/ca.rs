@@ -344,7 +344,13 @@ impl CertificateAuthority {
         }
         let cert_chain = vec![CertificateDer::from(leaf_der), CertificateDer::from(ca_der)];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_der));
-        let mut cfg = ServerConfig::builder()
+        let mut cfg = ServerConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .ok_or("TLS provider not initialized")?,
+        )
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
             .with_no_client_auth()
             .with_single_cert(cert_chain, key)
             .map_err(|e| format!("TLS ServerConfig build err: {e}"))?;
@@ -387,7 +393,7 @@ mod tests {
 
     #[tokio::test]
     async fn regeneration_discards_cached_leaves_and_old_trust() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tmp = std::env::temp_dir().join(format!("adgod_ca_rotate_{}", Uuid::new_v4()));
         let ca = CertificateAuthority::load_or_create(&tmp).unwrap();
         let original = ca.cert_der();
@@ -404,7 +410,7 @@ mod tests {
 
     #[tokio::test]
     async fn reloaded_ca_signs_leaf_trusted_by_original_root_der() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tmp = std::env::temp_dir().join(format!("adgod_ca_reload_{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
 
@@ -419,7 +425,11 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(original_root_der)).unwrap();
-        let client_cfg = ClientConfig::builder()
+        let client_cfg = ClientConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default().unwrap().clone(),
+        )
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
 
@@ -448,7 +458,7 @@ mod tests {
 
     #[tokio::test]
     async fn leaf_cert_includes_both_sni_and_connect_ip() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tmp = std::env::temp_dir().join(format!("adgod_ca_san_{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
 
@@ -461,7 +471,11 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(root_der)).unwrap();
         let client_cfg = Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(
+                rustls::crypto::CryptoProvider::get_default().unwrap().clone(),
+            )
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
