@@ -53,7 +53,8 @@ mod native {
     use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER};
     use windows::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-        MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB, TCP_TABLE_OWNER_PID_CONNECTIONS,
+        MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_FIN_WAIT1,
+        MIB_TCP_STATE_FIN_WAIT2, TCP_TABLE_OWNER_PID_CONNECTIONS,
     };
     use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows::Win32::System::Threading::{
@@ -88,7 +89,13 @@ mod native {
 
     fn owner(words: &[u32], peer: SocketAddr, local: SocketAddr) -> Option<u32> {
         let matches = |state, pid, src: u32, dst: u32| {
-            matches!(state, x if x == MIB_TCP_STATE_ESTAB.0 as u32 || x == 6 || x == 7)
+            [
+                MIB_TCP_STATE_ESTAB,
+                MIB_TCP_STATE_FIN_WAIT1,
+                MIB_TCP_STATE_FIN_WAIT2,
+            ]
+            .iter()
+            .any(|s| s.0 as u32 == state)
                 && pid != 0
                 && src as u16 == peer.port().to_be()
                 && dst as u16 == local.port().to_be()
@@ -127,8 +134,8 @@ mod native {
                     (matches(r.dwState, r.dwOwningPid, r.dwLocalPort, r.dwRemotePort)
                         && r.ucLocalAddr == a.ip().octets()
                         && r.ucRemoteAddr == b.ip().octets()
-                        && r.dwLocalScopeId == a.scope_id()
-                        && r.dwRemoteScopeId == b.scope_id())
+                        && u32::from_be(r.dwLocalScopeId) == a.scope_id()
+                        && u32::from_be(r.dwRemoteScopeId) == b.scope_id())
                     .then_some(r.dwOwningPid)
                 })
             }
@@ -143,9 +150,6 @@ mod native {
         };
         let peer = canonical(peer);
         let local = canonical(local);
-        if peer.is_ipv4() != local.is_ipv4() {
-            return None;
-        }
         if peer.is_ipv4() != local.is_ipv4() {
             return None;
         }
@@ -218,6 +222,28 @@ mod native {
             })
             .is_none());
             assert_eq!(tries, 4);
+        }
+
+        #[test]
+        fn scoped_ipv6_owner_matches_network_order_and_direction() {
+            let peer = "[fe80::1%12]:1234".parse().unwrap();
+            let local = "[fe80::2%34]:4321".parse().unwrap();
+            let mut words = [0u32; 15];
+            words[0] = 1;
+            words[1] = 0xfe800000u32.to_be();
+            words[4] = 1u32.to_be();
+            words[5] = 12u32.to_be();
+            words[6] = 1234u16.to_be().into();
+            words[7] = words[1];
+            words[10] = 2u32.to_be();
+            words[11] = 34u32.to_be();
+            words[12] = 4321u16.to_be().into();
+            words[13] = MIB_TCP_STATE_FIN_WAIT1.0 as u32;
+            words[14] = 42;
+            assert_eq!(owner(&words, peer, local), Some(42));
+            assert_eq!(owner(&words, local, peer), None);
+            words[5] = 0;
+            assert_eq!(owner(&words, peer, local), None);
         }
 
         #[test]
