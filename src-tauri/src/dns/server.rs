@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +33,7 @@ pub struct DnsService {
     stats_db: StatsDb,
     running: Arc<AsyncMutex<Option<RunningDns>>>,
     stop_token: Arc<RwLock<CancellationToken>>,
+    request_slots: Arc<Semaphore>,
 }
 
 impl DnsService {
@@ -50,6 +51,7 @@ impl DnsService {
             stats_db,
             running: Arc::new(AsyncMutex::new(None)),
             stop_token: Arc::new(RwLock::new(CancellationToken::new())),
+            request_slots: Arc::new(Semaphore::new(512)),
         }
     }
 
@@ -189,7 +191,11 @@ impl DnsService {
                                         let query = buf[..n].to_vec();
                                         let s = sock.clone();
                                         let svc = svc_udp.clone();
+                                        let Ok(permit) = svc.request_slots.clone().try_acquire_owned() else {
+                                            continue;
+                                        };
                                         tokio::spawn(async move {
+                                            let _permit = permit;
                                             if let Some(resp) = svc.handle_wire_query(&query, "DNS-UDP").await {
                                                 let _ = s.send_to(&resp, peer).await;
                                             }
@@ -213,7 +219,11 @@ impl DnsService {
                         res = listener.accept() => {
                             if let Ok((mut stream, _)) = res {
                                 let svc = svc_tcp.clone();
+                                let Ok(permit) = svc.request_slots.clone().try_acquire_owned() else {
+                                    continue;
+                                };
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     let mut len_buf = [0u8; 2];
                                     if tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len_buf)).await.is_ok() {
                                         let len = u16::from_be_bytes(len_buf) as usize;
