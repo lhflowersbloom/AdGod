@@ -1,6 +1,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -90,10 +91,19 @@ impl FilterLogEvent {
     }
 }
 
+#[derive(Default)]
+struct LogBusMetrics {
+    pending_len: AtomicUsize,
+    pending_high_water: AtomicUsize,
+    dropped_pending: AtomicU64,
+    evicted_history: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct LogBus {
     history: Arc<Mutex<VecDeque<FilterLogEvent>>>,
     pending: Arc<Mutex<Vec<FilterLogEvent>>>,
+    metrics: Arc<LogBusMetrics>,
 }
 
 impl Default for LogBus {
@@ -107,6 +117,7 @@ impl LogBus {
         Self {
             history: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
             pending: Arc::new(Mutex::new(Vec::with_capacity(128))),
+            metrics: Arc::new(LogBusMetrics::default()),
         }
     }
 
@@ -114,12 +125,20 @@ impl LogBus {
         if let Ok(mut hist) = self.history.lock() {
             if hist.len() >= MAX_LOG_ENTRIES {
                 hist.pop_back();
+                self.metrics.evicted_history.fetch_add(1, Ordering::Relaxed);
             }
             hist.push_front(event.clone());
         }
         if let Ok(mut pend) = self.pending.lock() {
             if pend.len() < MAX_PENDING_ENTRIES {
                 pend.push(event);
+                let len = pend.len();
+                self.metrics.pending_len.store(len, Ordering::Relaxed);
+                self.metrics
+                    .pending_high_water
+                    .fetch_max(len, Ordering::Relaxed);
+            } else {
+                self.metrics.dropped_pending.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -127,9 +146,12 @@ impl LogBus {
     pub fn drain_pending(&self) -> Vec<FilterLogEvent> {
         if let Ok(mut pend) = self.pending.lock() {
             if pend.is_empty() {
+                self.metrics.pending_len.store(0, Ordering::Relaxed);
                 return Vec::new();
             }
-            return std::mem::take(&mut *pend);
+            let drained = std::mem::take(&mut *pend);
+            self.metrics.pending_len.store(0, Ordering::Relaxed);
+            return drained;
         }
         Vec::new()
     }
@@ -147,6 +169,88 @@ impl LogBus {
         }
         if let Ok(mut pend) = self.pending.lock() {
             pend.clear();
+            self.metrics.pending_len.store(0, Ordering::Relaxed);
         }
+    }
+
+    pub fn metrics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pendingLen": self.metrics.pending_len.load(Ordering::Relaxed),
+            "pendingHighWater": self.metrics.pending_high_water.load(Ordering::Relaxed),
+            "droppedPending": self.metrics.dropped_pending.load(Ordering::Relaxed),
+            "evictedHistory": self.metrics.evicted_history.load(Ordering::Relaxed),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_event(i: usize) -> FilterLogEvent {
+        FilterLogEvent::new(
+            "HTTP",
+            "GET",
+            format!("https://example.test/{i}"),
+            "example.test",
+            "script",
+            LogStatus::Allowed,
+            Some(200),
+            "test",
+            "Example",
+            "General",
+            None,
+            None,
+            vec![],
+            0,
+            1,
+        )
+    }
+
+    #[test]
+    fn pending_overflow_tracks_drop_and_high_water() {
+        let bus = LogBus::new();
+        for i in 0..(MAX_PENDING_ENTRIES + 5) {
+            bus.push(test_event(i));
+        }
+        let before = bus.metrics();
+        assert_eq!(before["pendingLen"].as_u64(), Some(MAX_PENDING_ENTRIES as u64));
+        assert_eq!(before["pendingHighWater"].as_u64(), Some(MAX_PENDING_ENTRIES as u64));
+        assert_eq!(before["droppedPending"].as_u64(), Some(5));
+        assert_eq!(before["evictedHistory"].as_u64(), Some(0));
+
+        assert_eq!(bus.drain_pending().len(), MAX_PENDING_ENTRIES);
+        let after_drain = bus.metrics();
+        assert_eq!(after_drain["pendingLen"].as_u64(), Some(0));
+        assert_eq!(after_drain["pendingHighWater"].as_u64(), Some(MAX_PENDING_ENTRIES as u64));
+        assert_eq!(after_drain["droppedPending"].as_u64(), Some(5));
+        assert_eq!(after_drain["evictedHistory"].as_u64(), Some(0));
+
+        bus.push(test_event(MAX_PENDING_ENTRIES + 5));
+        let after_push = bus.metrics();
+        assert_eq!(after_push["pendingLen"].as_u64(), Some(1));
+        assert_eq!(after_push["pendingHighWater"].as_u64(), Some(MAX_PENDING_ENTRIES as u64));
+
+        bus.clear();
+        let after_clear = bus.metrics();
+        assert_eq!(after_clear["pendingLen"].as_u64(), Some(0));
+        assert_eq!(after_clear["droppedPending"].as_u64(), Some(5));
+    }
+
+    #[test]
+    fn history_overflow_tracks_evictions() {
+        let bus = LogBus::new();
+        for i in 0..(MAX_LOG_ENTRIES + 3) {
+            bus.push(test_event(i));
+            if (i + 1) % 500 == 0 {
+                let _ = bus.drain_pending();
+            }
+        }
+        let _ = bus.drain_pending();
+        let m = bus.metrics();
+        assert_eq!(m["pendingLen"].as_u64(), Some(0));
+        assert_eq!(m["droppedPending"].as_u64(), Some(0));
+        assert_eq!(m["evictedHistory"].as_u64(), Some(3));
+        assert_eq!(bus.snapshot(MAX_LOG_ENTRIES).len(), MAX_LOG_ENTRIES);
     }
 }

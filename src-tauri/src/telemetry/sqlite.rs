@@ -2,6 +2,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -91,6 +92,16 @@ struct PendingStat {
     bytes_saved: u64,
 }
 
+#[derive(Default)]
+struct StatsDbMetrics {
+    pending_len: AtomicUsize,
+    pending_high_water: AtomicUsize,
+    dropped_pending: AtomicU64,
+    dropped_requeue: AtomicU64,
+    flush_commits: AtomicU64,
+    flush_failures: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct StatsDb {
     conn: Arc<Mutex<Connection>>,
@@ -98,6 +109,7 @@ pub struct StatsDb {
     flush_lock: Arc<Mutex<()>>,
     next_retry_at: Arc<Mutex<Option<std::time::Instant>>>,
     retry_delay: Arc<Mutex<Duration>>,
+    metrics: Arc<StatsDbMetrics>,
 }
 
 impl StatsDb {
@@ -150,6 +162,18 @@ impl StatsDb {
             flush_lock: Arc::new(Mutex::new(())),
             next_retry_at: Arc::new(Mutex::new(None)),
             retry_delay: Arc::new(Mutex::new(Duration::from_secs(1))),
+            metrics: Arc::new(StatsDbMetrics::default()),
+        })
+    }
+
+    pub fn metrics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pendingLen": self.metrics.pending_len.load(Ordering::Relaxed),
+            "pendingHighWater": self.metrics.pending_high_water.load(Ordering::Relaxed),
+            "droppedPending": self.metrics.dropped_pending.load(Ordering::Relaxed),
+            "droppedRequeue": self.metrics.dropped_requeue.load(Ordering::Relaxed),
+            "flushCommits": self.metrics.flush_commits.load(Ordering::Relaxed),
+            "flushFailures": self.metrics.flush_failures.load(Ordering::Relaxed),
         })
     }
 
@@ -176,10 +200,16 @@ impl StatsDb {
         };
         let should_flush = if let Ok(mut pending) = self.pending.lock() {
             if pending.len() >= MAX_PENDING_STATS {
+                self.metrics.dropped_pending.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             pending.push(item);
-            pending.len() >= STATS_BATCH_SIZE
+            let len = pending.len();
+            self.metrics.pending_len.store(len, Ordering::Relaxed);
+            self.metrics
+                .pending_high_water
+                .fetch_max(len, Ordering::Relaxed);
+            len >= STATS_BATCH_SIZE
         } else {
             return;
         };
@@ -208,17 +238,22 @@ impl StatsDb {
         }
         let batch = if let Ok(mut pending) = self.pending.lock() {
             if pending.is_empty() {
+                self.metrics.pending_len.store(0, Ordering::Relaxed);
                 return;
             }
-            std::mem::take(&mut *pending)
+            let batch = std::mem::take(&mut *pending);
+            self.metrics.pending_len.store(0, Ordering::Relaxed);
+            batch
         } else {
             return;
         };
         let Ok(mut conn) = self.conn.lock() else {
+            self.metrics.flush_failures.fetch_add(1, Ordering::Relaxed);
             self.requeue(batch);
             return;
         };
         let Ok(tx) = conn.transaction() else {
+            self.metrics.flush_failures.fetch_add(1, Ordering::Relaxed);
             self.requeue(batch);
             self.schedule_retry();
             return;
@@ -244,13 +279,16 @@ impl StatsDb {
         }
         if failed {
             let _ = tx.rollback();
+            self.metrics.flush_failures.fetch_add(1, Ordering::Relaxed);
             self.requeue(batch);
             self.schedule_retry();
         } else if let Err(err) = tx.commit() {
             tracing::warn!("Stats batch commit failed: {err}");
+            self.metrics.flush_failures.fetch_add(1, Ordering::Relaxed);
             self.requeue(batch);
             self.schedule_retry();
         } else {
+            self.metrics.flush_commits.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut next) = self.next_retry_at.lock() { *next = None; }
             if let Ok(mut delay) = self.retry_delay.lock() { *delay = Duration::from_secs(1); }
         }
@@ -312,9 +350,23 @@ impl StatsDb {
     fn requeue(&self, mut batch: Vec<PendingStat>) {
         if let Ok(mut pending) = self.pending.lock() {
             batch.append(&mut *pending);
-            batch.truncate(MAX_PENDING_STATS);
+            let dropped = batch.len().saturating_sub(MAX_PENDING_STATS);
+            if dropped > 0 {
+                self.metrics
+                    .dropped_requeue
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
+                batch.truncate(MAX_PENDING_STATS);
+            }
+            let len = batch.len();
             *pending = batch;
+            self.metrics.pending_len.store(len, Ordering::Relaxed);
+            self.metrics
+                .pending_high_water
+                .fetch_max(len, Ordering::Relaxed);
         } else {
+            self.metrics
+                .dropped_requeue
+                .fetch_add(batch.len() as u64, Ordering::Relaxed);
             tracing::error!("Stats batch could not be requeued after SQLite failure");
         }
     }
@@ -461,6 +513,7 @@ impl StatsDb {
                 return;
             }
             pending.clear();
+            self.metrics.pending_len.store(0, Ordering::Relaxed);
             *self.next_retry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.retry_delay.lock().unwrap_or_else(|e| e.into_inner()) = Duration::from_secs(1);
         }
@@ -546,6 +599,75 @@ mod tests {
         assert!(db.pending.lock().unwrap().is_empty());
         assert!(db.next_retry_at.lock().unwrap().is_none());
         assert_eq!(*db.retry_delay.lock().unwrap(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn metrics_track_pending_and_requeue_overflow() {
+        let db = StatsDb::open(Path::new(":memory:")).unwrap();
+        *db.next_retry_at.lock().unwrap() = Some(std::time::Instant::now() + Duration::from_secs(60));
+        db.record(StatKind::Allowed, "c", "d", "a", "p", "old1.test", 0);
+        db.record(StatKind::Allowed, "c", "d", "a", "p", "old2.test", 0);
+        let batch = std::mem::take(&mut *db.pending.lock().unwrap());
+        for _ in 0..(MAX_PENDING_STATS + 3) {
+            db.record(StatKind::Allowed, "c", "d", "a", "p", "new.test", 0);
+        }
+        let before = db.metrics();
+        assert_eq!(before["pendingLen"].as_u64(), Some(MAX_PENDING_STATS as u64));
+        assert_eq!(before["pendingHighWater"].as_u64(), Some(MAX_PENDING_STATS as u64));
+        assert_eq!(before["droppedPending"].as_u64(), Some(3));
+        assert_eq!(before["droppedRequeue"].as_u64(), Some(0));
+        assert_eq!(before["flushCommits"].as_u64(), Some(0));
+        assert_eq!(before["flushFailures"].as_u64(), Some(0));
+
+        db.requeue(batch);
+        {
+            let pending = db.pending.lock().unwrap();
+            assert_eq!(pending.len(), MAX_PENDING_STATS);
+            assert_eq!(pending[0].domain, "old1.test");
+            assert_eq!(pending[1].domain, "old2.test");
+        }
+        let after = db.metrics();
+        assert_eq!(after["pendingLen"].as_u64(), Some(MAX_PENDING_STATS as u64));
+        assert_eq!(after["pendingHighWater"].as_u64(), Some(MAX_PENDING_STATS as u64));
+        assert_eq!(after["droppedPending"].as_u64(), Some(3));
+        assert_eq!(after["droppedRequeue"].as_u64(), Some(2));
+
+        db.clear();
+        let cleared = db.metrics();
+        assert_eq!(cleared["pendingLen"].as_u64(), Some(0));
+        assert_eq!(cleared["droppedPending"].as_u64(), Some(3));
+        assert_eq!(cleared["droppedRequeue"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn metrics_track_flush_rollback_and_commit() {
+        let db = StatsDb::open(Path::new(":memory:")).unwrap();
+        db.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_domain BEFORE INSERT ON domain_stats BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+        db.record(StatKind::AdBlocked, "c", "d", "a", "p", "example.test", 42);
+        db.flush_pending();
+
+        let failed = db.metrics();
+        assert_eq!(failed["pendingLen"].as_u64(), Some(1));
+        assert_eq!(failed["pendingHighWater"].as_u64(), Some(1));
+        assert_eq!(failed["flushFailures"].as_u64(), Some(1));
+        assert_eq!(failed["flushCommits"].as_u64(), Some(0));
+        assert_eq!(failed["droppedPending"].as_u64(), Some(0));
+        assert_eq!(failed["droppedRequeue"].as_u64(), Some(0));
+        assert_eq!(db.query_bundle("all").overview.total_requests, 0);
+        assert_eq!(db.metrics()["flushFailures"].as_u64(), Some(1));
+
+        db.conn.lock().unwrap().execute_batch("DROP TRIGGER fail_domain").unwrap();
+        db.flush_pending_force();
+
+        let committed = db.metrics();
+        assert_eq!(committed["pendingLen"].as_u64(), Some(0));
+        assert_eq!(committed["pendingHighWater"].as_u64(), Some(1));
+        assert_eq!(committed["flushFailures"].as_u64(), Some(1));
+        assert_eq!(committed["flushCommits"].as_u64(), Some(1));
+        assert_eq!(committed["droppedPending"].as_u64(), Some(0));
+        assert_eq!(committed["droppedRequeue"].as_u64(), Some(0));
+        assert_eq!(db.query_bundle("all").overview.total_requests, 1);
+        assert_eq!(db.metrics()["flushCommits"].as_u64(), Some(1));
     }
 
     #[test]

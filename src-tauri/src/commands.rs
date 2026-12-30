@@ -908,6 +908,8 @@ pub fn export_diagnostics(
         "totalAdRules": state.adblock.total_rules(),
         "totalDnsRules": state.dns.rule_count(),
         "dnsCache": state.dns.cache_stats(),
+        "logBus": state.log_bus.metrics(),
+        "statsDb": state.stats_db.metrics(),
         "pinnedHosts": state.proxy_ctx.pinned_bypass_hosts.iter().map(|h| h.key().clone()).collect::<Vec<_>>(),
         "recentLogs": state.log_bus.snapshot(200),
         "stats24h": state.stats_db.query_bundle("24h"),

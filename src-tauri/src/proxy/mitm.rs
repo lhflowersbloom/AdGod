@@ -1160,9 +1160,18 @@ mod tests {
                 assert_eq!(total, (512 * round) as u64);
                 drained += log_bus.drain_pending().len();
                 assert_eq!(drained, 512 * round);
+                let log_metrics = log_bus.metrics();
+                let db_metrics = stats_db.metrics();
+                for metrics in [&log_metrics, &db_metrics] {
+                    assert_eq!(metrics["pendingLen"], 0);
+                    assert_eq!(metrics["droppedPending"], 0);
+                }
+                assert_eq!(db_metrics["droppedRequeue"], 0);
+                assert_eq!(db_metrics["flushFailures"], 0);
                 let size = |file| fs::metadata(tmp.join(file)).map_or(0, |m| m.len());
                 eprintln!("sample {}", serde_json::json!({
                     "round": round, "requests": total, "logs": drained,
+                    "log_bus": log_metrics, "stats_db": db_metrics, "shm": size("stats.db-shm"),
                     "db": size("stats.db"), "wal": size("stats.db-wal"),
                     "burst_rps": 512.0 / elapsed.as_secs_f64(),
                     "p50_us": times[255].as_micros(), "p99_us": times[506].as_micros()
