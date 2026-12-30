@@ -51,7 +51,7 @@ try {
             cpuMs = $proc.TotalProcessorTime.TotalMilliseconds
             dbBytes = $s.db
             walBytes = $s.wal
-        } | Export-Csv -Path $csv -Append -NoTypeInformation -Encoding UTF8
+        } | Export-Csv -Path $csv -Append -Encoding UTF8
     }
     $proc.WaitForExit()
     if ($proc.ExitCode -ne 0 -or $n -ne $rounds) { throw "Incomplete run: $n/$rounds" }
