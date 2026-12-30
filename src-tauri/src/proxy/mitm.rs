@@ -1130,26 +1130,45 @@ mod tests {
         if benchmark {
             use futures_util::{stream, StreamExt};
             use std::time::Instant;
-            let start = Instant::now();
-            let requests = stream::iter(0..512).map(|i| {
-                let client = client.clone();
-                async move {
-                    let path = format!("/bench/{i}");
-                    let sent = Instant::now();
-                    let body = client.get(format!("http://127.0.0.1:{mock_port}{path}"))
-                        .timeout(Duration::from_secs(10)).send().await.unwrap()
-                        .error_for_status().unwrap().text().await.unwrap();
-                    assert!(body.contains(&format!("OK:{path}</body>")));
-                    sent.elapsed()
-                }
-            }).buffer_unordered(16).collect::<Vec<_>>();
-            let mut times = tokio::time::timeout(Duration::from_secs(60), requests).await.unwrap();
-            let elapsed = start.elapsed();
-            times.sort_unstable();
-            assert_eq!(times.len(), 512);
-            assert_eq!(stats_db.query_bundle("24h").overview.total_requests, 512);
-            eprintln!("HTTP loopback n=512 concurrency=16 elapsed={elapsed:?} rps={:.1} p50={:?} p99={:?}",
-                512.0 / elapsed.as_secs_f64(), times[255], times[506]);
+            let rounds = std::env::var("ADGOD_SOAK_ROUNDS")
+                .map(|s| s.parse::<usize>().expect("invalid soak rounds")).unwrap_or(1);
+            assert!((1..=360).contains(&rounds));
+            let mut cadence = tokio::time::interval(Duration::from_secs(5));
+            cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut drained = 0;
+            for round in 1..=rounds {
+                cadence.tick().await;
+                let start = Instant::now();
+                let requests = stream::iter(0..512).map(|i| {
+                    let client = client.clone();
+                    async move {
+                        let path = format!("/bench/{round}/{i}");
+                        let sent = Instant::now();
+                        let body = client.get(format!("http://127.0.0.1:{mock_port}{path}"))
+                            .timeout(Duration::from_secs(10)).send().await.unwrap()
+                            .error_for_status().unwrap().text().await.unwrap();
+                        assert!(body.contains(&format!("OK:{path}</body>")));
+                        sent.elapsed()
+                    }
+                }).buffer_unordered(16).collect::<Vec<_>>();
+                let mut times = tokio::time::timeout(Duration::from_secs(60), requests).await.unwrap();
+                let elapsed = start.elapsed();
+                times.sort_unstable();
+                assert_eq!(times.len(), 512);
+                if round % 60 == 0 { stats_db.compact_history().unwrap(); }
+                let total = stats_db.query_bundle("all").overview.total_requests;
+                assert_eq!(total, (512 * round) as u64);
+                drained += log_bus.drain_pending().len();
+                assert_eq!(drained, 512 * round);
+                let size = |file| fs::metadata(tmp.join(file)).map_or(0, |m| m.len());
+                eprintln!("sample {}", serde_json::json!({
+                    "round": round, "requests": total, "logs": drained,
+                    "db": size("stats.db"), "wal": size("stats.db-wal"),
+                    "burst_rps": 512.0 / elapsed.as_secs_f64(),
+                    "p50_us": times[255].as_micros(), "p99_us": times[506].as_micros()
+                }));
+            }
+            if rounds > 1 { cadence.tick().await; }
             server.stop();
             origin.abort();
             let _ = origin.await;
