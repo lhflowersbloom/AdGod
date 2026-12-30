@@ -8,9 +8,9 @@ use crate::telemetry::sqlite::{StatKind, StatsDb};
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,8 +25,28 @@ struct RunningDns {
     handles: Vec<JoinHandle<()>>,
 }
 
-type FlightKey = (u64, String, u16, String, String, String);
+type FlightKey = (u64, String, u16);
 type FlightResult = Result<Vec<u8>, String>;
+type Flights = Mutex<HashMap<FlightKey, watch::Sender<Option<FlightResult>>>>;
+
+struct FlightGuard<'a> {
+    flights: &'a Flights,
+    key: FlightKey,
+    sender: watch::Sender<Option<FlightResult>>,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        // Only the owner removes its entry. Cancellation also closes the channel.
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        if flights
+            .get(&self.key)
+            .is_some_and(|s| s.same_channel(&self.sender))
+        {
+            flights.remove(&self.key);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct DnsService {
@@ -38,7 +58,7 @@ pub struct DnsService {
     running: Arc<AsyncMutex<Option<RunningDns>>>,
     stop_token: Arc<RwLock<CancellationToken>>,
     request_slots: Arc<Semaphore>,
-    flights: Arc<Mutex<HashMap<FlightKey, watch::Sender<Option<FlightResult>>>>>,
+    flights: Arc<Flights>,
 }
 
 impl DnsService {
@@ -75,10 +95,14 @@ impl DnsService {
                 || guard.dns.enabled != settings.dns.enabled
                 || guard.dns.system_dns_port53 != settings.dns.system_dns_port53
                 || guard.dns.blocking_mode != settings.dns.blocking_mode
+                || guard.outbound_proxy.fallback_to_direct
+                    != settings.outbound_proxy.fallback_to_direct
                 || crate::proxy::outbound::active_internal_proxy_url(&guard)
                     != crate::proxy::outbound::active_internal_proxy_url(settings);
             *guard = settings.clone();
-            if changed { self.clear_cache(); }
+            if changed {
+                self.clear_cache();
+            }
         }
     }
 
@@ -91,10 +115,8 @@ impl DnsService {
     }
 
     pub fn clear_cache(&self) {
+        // Generation separates new requests; existing waiters keep their sender.
         self.cache.clear();
-        if let Ok(mut flights) = self.flights.lock() {
-            flights.clear();
-        }
     }
 
     pub fn is_domain_blocked(&self, domain: &str) -> Option<String> {
@@ -107,7 +129,14 @@ impl DnsService {
 
     fn current_server(
         &self,
-    ) -> Option<(DnsServerPreset, DnsBlockingMode, bool, bool, Option<String>)> {
+    ) -> Option<(
+        DnsServerPreset,
+        DnsBlockingMode,
+        bool,
+        bool,
+        Option<String>,
+        bool,
+    )> {
         let cfg = self.settings.read().ok()?;
         let active = cfg.protection_enabled && cfg.dns.enabled;
         let server = cfg
@@ -124,6 +153,7 @@ impl DnsService {
             cfg.dns.cache_enabled,
             active,
             proxy_url,
+            cfg.outbound_proxy.fallback_to_direct,
         ))
     }
 
@@ -197,19 +227,23 @@ impl DnsService {
                             res = sock.recv_from(&mut buf) => {
                                 match res {
                                     Ok((n, peer)) => {
+                                        let Ok(permit) = svc_udp.request_slots.clone().try_acquire_owned() else {
+                                            continue;
+                                        };
                                         let query = buf[..n].to_vec();
                                         let s = sock.clone();
                                         let svc = svc_udp.clone();
-                                        let Ok(permit) = svc.request_slots.clone().try_acquire_owned() else {
-                                            continue;
-                                        };
+                                        let stop = tok_udp.clone();
                                         tokio::spawn(async move {
                                             let _permit = permit;
-                                            if let Some(resp) = svc.handle_wire_query(&query, "DNS-UDP").await {
-                                                let _ = s.send_to(&resp, peer).await;
-                                            }
+                                            stop.run_until_cancelled(async {
+                                                if let Some(resp) = svc.handle_wire_query(&query, "DNS-UDP").await {
+                                                    let _ = s.send_to(&resp, peer).await;
+                                                }
+                                            }).await;
                                         });
                                     }
+                                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
                                     Err(e) => {
                                         tracing::warn!("DNS UDP recv error: {e}");
                                         break;
@@ -231,24 +265,13 @@ impl DnsService {
                                 let Ok(permit) = svc.request_slots.clone().try_acquire_owned() else {
                                     continue;
                                 };
+                                let stop = tok_tcp.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    let mut len_buf = [0u8; 2];
-                                    if tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len_buf)).await.is_ok() {
-                                        let len = u16::from_be_bytes(len_buf) as usize;
-                                        if !(12..=4096).contains(&len) {
-                                            return;
-                                        }
-                                        let mut q = vec![0u8; len];
-                                        if tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut q)).await.is_ok() {
-                                            if let Some(resp) = svc.handle_wire_query(&q, "DNS-TCP").await {
-                                                let rlen = (resp.len() as u16).to_be_bytes();
-                                                let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&rlen)).await;
-                                                let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&resp)).await;
-                                            }
-                                        }
-                                    }
+                                    stop.run_until_cancelled(svc.serve_tcp(&mut stream)).await;
                                 });
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
                             }
                         }
                     }
@@ -262,6 +285,28 @@ impl DnsService {
             handles,
         });
         Ok(())
+    }
+
+    async fn serve_tcp(&self, stream: &mut tokio::net::TcpStream) {
+        let budget = Duration::from_secs(5);
+        let frame = tokio::time::timeout(budget, async {
+            let len = stream.read_u16().await? as usize;
+            if !(12..=4096).contains(&len) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let mut query = vec![0; len];
+            stream.read_exact(&mut query).await?;
+            Ok::<_, std::io::Error>(query)
+        })
+        .await;
+        let Ok(Ok(query)) = frame else { return };
+        if let Some(response) = self.handle_wire_query(&query, "DNS-TCP").await {
+            let _ = tokio::time::timeout(budget, async {
+                stream.write_u16(response.len() as u16).await?;
+                stream.write_all(&response).await
+            })
+            .await;
+        }
     }
 
     pub fn stop_listener(&self) {
@@ -281,7 +326,7 @@ impl DnsService {
         let (company, category) = lookup_company_owned(&domain);
 
         let generation = self.cache.generation();
-        let (server, mode, cache_enabled, active, proxy_url) = self.current_server()?;
+        let (server, mode, cache_enabled, active, proxy_url, fallback) = self.current_server()?;
 
         if active {
             if let Some(rule) = self.filter.check_domain(&domain) {
@@ -317,6 +362,11 @@ impl DnsService {
             }
         }
 
+        // Only ordinary recursive IN queries fit the domain/type cache key.
+        const RD_ONLY_SINGLE_QUESTION: &[u8] = &[1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let cache_enabled = cache_enabled
+            && query_wire.get(2..12) == Some(RD_ONLY_SINGLE_QUESTION)
+            && query.query_class() == hickory_proto::rr::DNSClass::IN;
         if cache_enabled {
             if let Some(cached) = self.cache.get(&domain, qtype_u16, tx_id) {
                 let dur = start.elapsed().as_millis() as u64;
@@ -343,7 +393,7 @@ impl DnsService {
 
         if !cache_enabled {
             return self.finish_dns_response(
-                forward_query(&server, query_wire, proxy_url.as_deref())
+                forward_query(&server, query_wire, proxy_url.as_deref(), fallback)
                     .await
                     .map_err(|err| err.to_string()),
                 &query,
@@ -360,35 +410,29 @@ impl DnsService {
             );
         }
 
-        let flight_key = (
-            generation,
-            server.id.clone(),
-            qtype_u16,
-            domain.to_ascii_lowercase(),
-            proxy_url.clone().unwrap_or_default(),
-            format!(
-                "{:?}:{:?}:{}:{}",
-                req.op_code(),
-                query.query_class(),
-                req.recursion_desired(),
-                req.authentic_data()
-            ),
-        );
+        let flight_key = (generation, domain.to_ascii_lowercase(), qtype_u16);
         let registration = {
             let mut flights = self.flights.lock().ok()?;
             if let Some(sender) = flights.get(&flight_key) {
-                Some((sender.subscribe(), false))
+                Some((sender.subscribe(), None))
             } else if flights.len() >= 512 {
                 None
             } else {
                 let (sender, receiver) = watch::channel(None);
-                flights.insert(flight_key.clone(), sender);
-                Some((receiver, true))
+                flights.insert(flight_key.clone(), sender.clone());
+                Some((
+                    receiver,
+                    Some(FlightGuard {
+                        flights: &self.flights,
+                        key: flight_key,
+                        sender,
+                    }),
+                ))
             }
         };
         let Some((mut receiver, leader)) = registration else {
             return self.finish_dns_response(
-                forward_query(&server, query_wire, proxy_url.as_deref())
+                forward_query(&server, query_wire, proxy_url.as_deref(), fallback)
                     .await
                     .map_err(|err| err.to_string()),
                 &query,
@@ -405,35 +449,43 @@ impl DnsService {
             );
         };
 
-        if leader {
-            let result = forward_query(&server, query_wire, proxy_url.as_deref())
-                .await
-                .map_err(|err| err.to_string());
-            if let Ok(mut flights) = self.flights.lock() {
-                if let Some(sender) = flights.remove(&flight_key) {
-                    let _ = sender.send(Some(result.clone()));
-                }
-            }
-            self.finish_dns_response(
-                result,
+        if let Some(guard) = leader {
+            // Recheck without counting another miss if a previous flight just completed.
+            let (result, store) = match self.cache.peek(generation, &domain, qtype_u16, tx_id) {
+                Some(hit) => (Ok(hit), false),
+                None => (
+                    forward_query(&server, query_wire, proxy_url.as_deref(), fallback).await,
+                    true,
+                ),
+            };
+            let response = self.finish_dns_response(
+                result.clone(),
                 &query,
                 &domain,
                 qtype,
                 &company,
                 &category,
                 &server,
-                cache_enabled,
+                store,
                 generation,
                 start,
                 proto_label,
                 tx_id,
-            )
+            );
+            guard.sender.send_replace(Some(result));
+            response
         } else {
-            let waited = tokio::time::timeout(Duration::from_secs(5), receiver.changed()).await;
-            let _ = waited;
-            let result = receiver.borrow().clone().unwrap_or_else(|| {
-                Err("DNS upstream flight ended without a result".to_string())
-            });
+            // A subscriber can join after publication but before the guard drops.
+            let result = match tokio::time::timeout(
+                Duration::from_secs(11),
+                receiver.wait_for(Option::is_some),
+            )
+            .await
+            {
+                Ok(Ok(value)) => value.clone().expect("wait_for checked the result"),
+                Ok(Err(_)) => Err("DNS upstream flight cancelled".into()),
+                Err(_) => Err("DNS upstream flight timed out".into()),
+            };
             self.finish_dns_response(
                 result,
                 &query,
@@ -442,7 +494,7 @@ impl DnsService {
                 &company,
                 &category,
                 &server,
-                cache_enabled,
+                false,
                 generation,
                 start,
                 proto_label,
@@ -469,7 +521,9 @@ impl DnsService {
     ) -> Option<Vec<u8>> {
         match result {
             Ok(resp_wire) => {
-                let parsed = Message::from_vec(&resp_wire).ok();
+                let parsed = cache_enabled
+                    .then(|| Message::from_vec(&resp_wire).ok())
+                    .flatten();
                 let cacheable = parsed.as_ref().is_some_and(|message| {
                     matches!(
                         message.response_code(),
@@ -481,13 +535,8 @@ impl DnsService {
                         .as_ref()
                         .and_then(|m| m.answers().iter().map(|r| r.ttl()).min())
                         .unwrap_or(60);
-                    self.cache.insert(
-                        generation,
-                        domain,
-                        qtype.into(),
-                        resp_wire.clone(),
-                        ttl,
-                    );
+                    self.cache
+                        .insert(generation, domain, qtype.into(), resp_wire.clone(), ttl);
                 }
                 let mut response = resp_wire;
                 if response.len() >= 2 {
@@ -550,7 +599,8 @@ impl DnsService {
             .try_acquire_owned()
             .map_err(|_| "DNS resolver is busy".to_string())?;
         let generation = self.cache.generation();
-        if let Some((server, _, cache_enabled, active, proxy_url)) = self.current_server() {
+        if let Some((server, _, cache_enabled, active, proxy_url, fallback)) = self.current_server()
+        {
             if active {
                 if let Ok(query) = build_a_query(host, 0x4242) {
                     let wire = if cache_enabled {
@@ -559,25 +609,37 @@ impl DnsService {
                         } else {
                             let fresh = tokio::time::timeout(
                                 Duration::from_millis(1500),
-                                forward_query(&server, &query, proxy_url.as_deref()),
+                                forward_query(&server, &query, proxy_url.as_deref(), fallback),
                             )
                             .await
                             .ok()
                             .and_then(|r| r.ok());
                             if let Some(ref w) = fresh {
-                                let ttl = Message::from_vec(w)
-                                    .ok()
-                                    .and_then(|m| m.answers().iter().map(|r| r.ttl()).min())
-                                    .unwrap_or(60);
-                                self.cache
-                                    .insert(generation, host, RecordType::A.into(), w.clone(), ttl);
+                                if let Ok(m) = Message::from_vec(w) {
+                                    if !m.truncated()
+                                        && matches!(
+                                            m.response_code(),
+                                            ResponseCode::NoError | ResponseCode::NXDomain
+                                        )
+                                    {
+                                        let ttl =
+                                            m.answers().iter().map(|r| r.ttl()).min().unwrap_or(60);
+                                        self.cache.insert(
+                                            generation,
+                                            host,
+                                            RecordType::A.into(),
+                                            w.clone(),
+                                            ttl,
+                                        );
+                                    }
+                                }
                             }
                             fresh
                         }
                     } else {
                         tokio::time::timeout(
                             Duration::from_millis(1500),
-                            forward_query(&server, &query, proxy_url.as_deref()),
+                            forward_query(&server, &query, proxy_url.as_deref(), fallback),
                         )
                         .await
                         .ok()
@@ -599,6 +661,12 @@ impl DnsService {
                             }
                         }
                     }
+                }
+                if proxy_url.is_some()
+                    && !fallback
+                    && server.protocol == crate::config::models::DnsProtocol::Doh
+                {
+                    return Err("Proxied DoH lookup failed; direct fallback disabled".into());
                 }
             }
         }
@@ -663,6 +731,157 @@ mod tests {
     use super::*;
     use crate::dns::upstream::build_a_query;
 
+    async fn fixture() -> (DnsService, UdpSocket) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = AppSettings::default();
+        cfg.protection_enabled = false;
+        cfg.dns.cache_enabled = true;
+        cfg.dns.servers.truncate(1);
+        let server = &mut cfg.dns.servers[0];
+        server.protocol = crate::config::models::DnsProtocol::Udp;
+        server.endpoint = socket.local_addr().unwrap().to_string();
+        cfg.dns.selected_server_id = server.id.clone();
+        cfg.dns.dns_filters.clear();
+        let db = StatsDb::open(Path::new(":memory:")).unwrap();
+        (
+            DnsService::new(&cfg, Path::new("."), LogBus::new(), db),
+            socket,
+        )
+    }
+
+    async fn ask(svc: &DnsService, id: u16) -> Message {
+        let name = if id % 2 == 0 {
+            "Hot.Example."
+        } else {
+            "hot.example"
+        };
+        let q = build_a_query(name, id).unwrap();
+        let wire = svc.handle_wire_query(&q, "DNS-UDP").await.unwrap();
+        let msg = Message::from_vec(&wire).unwrap();
+        assert_eq!(msg.id(), id);
+        msg
+    }
+
+    async fn receive(socket: &UdpSocket) -> (Message, SocketAddr) {
+        let mut buf = [0; 512];
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        (Message::from_vec(&buf[..n]).unwrap(), peer)
+    }
+
+    async fn reply(socket: &UdpSocket, (mut msg, peer): (Message, SocketAddr), code: ResponseCode) {
+        msg.set_message_type(MessageType::Response)
+            .set_response_code(code);
+        socket.send_to(&msg.to_vec().unwrap(), peer).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_partial_frame_stops_on_cancel_or_eof() {
+        let (svc, _) = fixture().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for cancel in [true, false] {
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            client.write_all(&[0, 32, 1]).await.unwrap();
+            let token = CancellationToken::new();
+            let mut task = Box::pin(token.run_until_cancelled(svc.serve_tcp(&mut stream)));
+            assert!(futures_util::poll!(&mut task).is_pending());
+            if cancel {
+                token.cancel();
+            } else {
+                client.shutdown().await.unwrap();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap();
+            assert_eq!(result.is_none(), cancel);
+        }
+    }
+
+    #[tokio::test]
+    async fn singleflight_100_ids_one_datagram() {
+        let (svc, socket) = fixture().await;
+        let start = Instant::now();
+        let mut queries = Box::pin(futures_util::future::join_all(
+            (1..=100).map(|id| ask(&svc, id)),
+        ));
+        let packet = tokio::select! {
+            packet = receive(&socket) => packet,
+            _ = &mut queries => panic!("completed before mock response"),
+        };
+        assert_eq!(svc.cache_stats().misses, 100);
+        let (msg, peer) = &packet;
+        socket.send_to(&[0; 3], *peer).await.unwrap();
+        socket.send_to(&msg.to_vec().unwrap(), *peer).await.unwrap();
+        let mut wrong = msg.clone();
+        wrong.set_id(999);
+        reply(&socket, (wrong, *peer), ResponseCode::ServFail).await;
+        reply(&socket, packet, ResponseCode::NoError).await;
+        let answers = tokio::time::timeout(Duration::from_secs(2), queries)
+            .await
+            .unwrap();
+        assert!(answers
+            .iter()
+            .all(|m| m.response_code() == ResponseCode::NoError));
+        assert_eq!(ask(&svc, 101).await.response_code(), ResponseCode::NoError);
+        assert_eq!(svc.cache_stats().hits, 1);
+        assert_eq!(
+            socket.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(svc.flights.lock().unwrap().is_empty());
+        eprintln!(
+            "100 concurrent queries, one upstream datagram, plus cache hit: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn singleflight_clear_preserves_waiters_and_new_cache() {
+        let (svc, socket) = fixture().await;
+        let mut old = Box::pin(ask(&svc, 1));
+        let first = tokio::select! { p = receive(&socket) => p, _ = &mut old => panic!() };
+        let mut waiter = Box::pin(ask(&svc, 2));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        svc.clear_cache();
+        let mut new = Box::pin(ask(&svc, 3));
+        let second = tokio::select! { p = receive(&socket) => p, _ = &mut new => panic!() };
+        reply(&socket, second, ResponseCode::NoError).await;
+        assert_eq!(new.await.response_code(), ResponseCode::NoError);
+        reply(&socket, first, ResponseCode::NXDomain).await;
+        assert_eq!(old.await.response_code(), ResponseCode::NXDomain);
+        assert_eq!(waiter.await.response_code(), ResponseCode::NXDomain);
+        assert_eq!(ask(&svc, 4).await.response_code(), ResponseCode::NoError);
+    }
+
+    #[tokio::test]
+    async fn singleflight_cancel_and_servfail_allow_retry() {
+        let (svc, socket) = fixture().await;
+        let mut leader = Box::pin(ask(&svc, 1));
+        tokio::select! { _ = receive(&socket) => (), _ = &mut leader => panic!() }
+        let mut waiter = Box::pin(ask(&svc, 2));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        drop(leader);
+        assert!(svc.flights.lock().unwrap().is_empty());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .unwrap()
+                .response_code(),
+            ResponseCode::ServFail
+        );
+        for code in [ResponseCode::ServFail, ResponseCode::NoError] {
+            let (msg, ()) = tokio::join!(ask(&svc, 3), async {
+                reply(&socket, receive(&socket).await, code).await
+            });
+            assert_eq!(msg.response_code(), code);
+        }
+    }
+
     #[test]
     fn synthesizes_zero_ip_and_nxdomain_and_caches() {
         let q_bytes = build_a_query("doubleclick.net", 0xABCD).unwrap();
@@ -684,7 +903,13 @@ mod tests {
 
         let cache = DnsCache::new(64);
         let generation = cache.generation();
-        cache.insert(generation, "example.com", RecordType::A.into(), zero_bytes.clone(), 60);
+        cache.insert(
+            generation,
+            "example.com",
+            RecordType::A.into(),
+            zero_bytes.clone(),
+            60,
+        );
         let hit = cache
             .get("example.com", RecordType::A.into(), 0x1122)
             .unwrap();
@@ -692,7 +917,17 @@ mod tests {
         assert_eq!(hit_msg.id(), 0x1122);
         assert_eq!(cache.stats().hits, 1);
         cache.clear();
-        cache.insert(generation, "example.com", RecordType::A.into(), zero_bytes, 60);
-        assert_eq!(cache.stats().entries, 0, "discard late replies after network change");
+        cache.insert(
+            generation,
+            "example.com",
+            RecordType::A.into(),
+            zero_bytes,
+            60,
+        );
+        assert_eq!(
+            cache.stats().entries,
+            0,
+            "discard late replies after network change"
+        );
     }
 }

@@ -68,6 +68,24 @@ impl DnsCache {
         None
     }
 
+    pub(super) fn peek(
+        &self,
+        generation: u64,
+        domain: &str,
+        qtype: u16,
+        tx_id: u16,
+    ) -> Option<Vec<u8>> {
+        let key = (Self::normalize_domain(domain), qtype);
+        let inner = self.inner.lock().ok()?;
+        let entry = inner.map.peek(&key)?;
+        if inner.generation != generation || entry.expires_at <= Instant::now() {
+            return None;
+        }
+        let mut wire = entry.wire_bytes.clone();
+        wire[..2].copy_from_slice(&tx_id.to_be_bytes());
+        Some(wire)
+    }
+
     pub fn generation(&self) -> u64 {
         self.inner
             .lock()

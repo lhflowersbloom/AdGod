@@ -289,6 +289,7 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     #[cfg(windows)]
                     if system::network_change::take_change() {
+                        dns::upstream::reset_doh_clients();
                         watch_state.dns.clear_cache();
                         watch_state.proxy_ctx.rebuild_upstream_proxy(&watch_state.snapshot_settings());
                         let _ = app_watch.emit("settings-synced", true);

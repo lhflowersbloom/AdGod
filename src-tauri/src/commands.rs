@@ -460,7 +460,7 @@ pub async fn test_dns_latency(
         .cloned()
         .ok_or_else(|| "DNS server not found".to_string())?;
     let proxy_url = active_internal_proxy_url(&cfg);
-    let latency = measure_server_latency(&server, proxy_url.as_deref()).await?;
+    let latency = measure_server_latency(&server, proxy_url.as_deref(), cfg.outbound_proxy.fallback_to_direct).await?;
     if let Some(target) = cfg.dns.servers.iter_mut().find(|s| s.id == server_id) {
         target.last_latency_ms = Some(latency);
     }

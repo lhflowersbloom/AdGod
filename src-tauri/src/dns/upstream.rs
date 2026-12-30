@@ -1,9 +1,10 @@
 use crate::config::models::{DnsProtocol, DnsServerPreset};
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RecordType};
+use lru::LruCache;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -13,63 +14,160 @@ use tokio_rustls::TlsConnector;
 
 const MAX_DNS_WIRE_BYTES: usize = u16::MAX as usize;
 const DNS_IO_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_DOH_CLIENTS: usize = 16;
+
+type ClientKey = (String, Option<String>, Option<String>);
+type ClientSlot = Arc<OnceLock<Result<reqwest::Client, String>>>;
+static DOH_CLIENTS: OnceLock<Mutex<LruCache<ClientKey, ClientSlot>>> = OnceLock::new();
+
+pub(crate) fn reset_doh_clients() {
+    if let Some(clients) = DOH_CLIENTS.get() {
+        clients.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn doh_client(
+    server: &DnsServerPreset,
+    proxy_url: Option<&str>,
+) -> Result<reqwest::Client, String> {
+    let key = (
+        server.endpoint.clone(),
+        server.bootstrap_ip.clone(),
+        proxy_url.map(str::to_owned),
+    );
+    let clients =
+        DOH_CLIENTS.get_or_init(|| Mutex::new(LruCache::new(MAX_DOH_CLIENTS.try_into().unwrap())));
+    let slot = clients
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert(key.clone(), ClientSlot::default)
+        .clone();
+    let result = slot.get_or_init(|| build_doh_client(server, proxy_url));
+    if result.is_err() {
+        let mut cache = clients.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.peek(&key).is_some_and(|v| Arc::ptr_eq(v, &slot)) {
+            cache.pop(&key);
+        }
+    }
+    result.clone()
+}
+
+fn build_doh_client(
+    server: &DnsServerPreset,
+    proxy_url: Option<&str>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(3))
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(90));
+    if let Some(proxy_url) = proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|e| format!("DoH proxy configuration error: {e}"))?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+        if let (Ok(parsed), Some(ip_str)) =
+            (url::Url::parse(&server.endpoint), &server.bootstrap_ip)
+        {
+            if let (Some(host), Ok(ip)) = (parsed.host_str(), ip_str.parse::<IpAddr>()) {
+                let port = parsed.port_or_known_default().unwrap_or(443);
+                builder = builder.resolve(host, SocketAddr::new(ip, port));
+            }
+        }
+    }
+    builder.build().map_err(|e| format!("DoH client err: {e}"))
+}
 
 pub async fn forward_query(
     server: &DnsServerPreset,
     query_wire: &[u8],
     proxy_url: Option<&str>,
+    fallback: bool,
 ) -> Result<Vec<u8>, String> {
-    match server.protocol {
-        DnsProtocol::Doh => forward_doh(server, query_wire, proxy_url).await,
-        DnsProtocol::Dot => forward_dot(server, query_wire).await,
-        DnsProtocol::Udp => forward_udp(server, query_wire).await,
+    let request = Message::from_vec(query_wire).map_err(|e| e.to_string())?;
+    let mut wire = match server.protocol {
+        DnsProtocol::Doh => forward_doh(server, query_wire, proxy_url, fallback).await,
+        DnsProtocol::Dot => {
+            tokio::time::timeout(Duration::from_secs(10), forward_dot(server, query_wire))
+                .await
+                .map_err(|_| "DoT timeout".to_string())?
+        }
+        DnsProtocol::Udp => return forward_udp(server, query_wire, &request).await,
+    }?;
+    if server.protocol == DnsProtocol::Doh && wire.starts_with(&[0, 0]) {
+        wire[..2].copy_from_slice(&request.id().to_be_bytes());
     }
+    if !matches_response(&request, &wire) {
+        return Err("Mismatched DNS response".into());
+    }
+    Ok(wire)
+}
+
+fn matches_response(req: &Message, wire: &[u8]) -> bool {
+    Message::from_vec(wire).is_ok_and(|resp| {
+        resp.message_type() == MessageType::Response
+            && resp.id() == req.id()
+            && resp.op_code() == req.op_code()
+            && resp.queries() == req.queries()
+    })
+}
+
+async fn read_doh(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_DNS_WIRE_BYTES as u64)
+    {
+        return Err("DoH response too large".into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("DoH read error: {e}"))?
+    {
+        if chunk.len() > MAX_DNS_WIRE_BYTES - bytes.len() {
+            return Err("DoH response too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() < 12 {
+        return Err("Short DoH response".into());
+    }
+    Ok(bytes)
 }
 
 async fn forward_doh(
     server: &DnsServerPreset,
     query_wire: &[u8],
     proxy_url: Option<&str>,
+    fallback: bool,
 ) -> Result<Vec<u8>, String> {
-    if let Some(p_url) = proxy_url {
-        if let Ok(proxy) = reqwest::Proxy::all(p_url) {
-            if let Ok(client) = reqwest::Client::builder()
-                .proxy(proxy)
-                .timeout(Duration::from_secs(5))
-                .build()
+    if proxy_url.is_some() {
+        if let Ok(client) = doh_client(server, proxy_url) {
+            if let Ok(resp) = client
+                .post(&server.endpoint)
+                .header("content-type", "application/dns-message")
+                .header("accept", "application/dns-message")
+                .body(query_wire.to_vec())
+                .send()
+                .await
             {
-                if let Ok(resp) = client
-                    .post(&server.endpoint)
-                    .header("content-type", "application/dns-message")
-                    .header("accept", "application/dns-message")
-                    .body(query_wire.to_vec())
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            if (12..=MAX_DNS_WIRE_BYTES).contains(&bytes.len()) {
-                                return Ok(bytes.to_vec());
-                            }
-                            return Err("DoH proxy response has an invalid DNS wire size".to_string());
-                        }
-                    }
+                if resp.status().is_success() {
+                    return read_doh(resp).await;
                 }
             }
         }
     }
 
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(5));
-    // Bootstrap IP prevents circular DNS lookups when resolving the DoH endpoint itself
-    if let (Ok(parsed), Some(ip_str)) = (url::Url::parse(&server.endpoint), &server.bootstrap_ip) {
-        if let (Some(host), Ok(ip)) = (parsed.host_str(), ip_str.parse::<IpAddr>()) {
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            builder = builder.resolve(host, SocketAddr::new(ip, port));
-        }
+    if proxy_url.is_some() && !fallback {
+        return Err("DoH proxy unavailable; direct fallback disabled".into());
     }
-    let client = builder.build().map_err(|e| format!("DoH client err: {e}"))?;
+    let client = doh_client(server, None)?;
     let resp = client
         .post(&server.endpoint)
         .header("content-type", "application/dns-message")
@@ -81,14 +179,7 @@ async fn forward_doh(
     if !resp.status().is_success() {
         return Err(format!("DoH HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("DoH read error: {e}"))?;
-    if bytes.len() < 12 || bytes.len() > MAX_DNS_WIRE_BYTES {
-        return Err("DoH response has an invalid DNS wire size".to_string());
-    }
-    Ok(bytes.to_vec())
+    read_doh(resp).await
 }
 
 async fn forward_dot(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<u8>, String> {
@@ -123,14 +214,17 @@ async fn forward_dot(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<
             .ok_or_else(|| "DoT host has no addresses".to_string())?
     };
 
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls_cfg = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(tls_cfg));
-    let server_name =
-        ServerName::try_from(host.to_string()).map_err(|_| "Invalid DoT server name".to_string())?;
+    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+    let connector = CONNECTOR.get_or_init(|| {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        TlsConnector::from(Arc::new(tls_cfg))
+    });
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|_| "Invalid DoT server name".to_string())?;
 
     let tcp = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(target_addr))
         .await
@@ -172,13 +266,19 @@ async fn forward_dot(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<
     Ok(buf)
 }
 
-async fn forward_udp(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<u8>, String> {
+async fn forward_udp(
+    server: &DnsServerPreset,
+    query_wire: &[u8],
+    request: &Message,
+) -> Result<Vec<u8>, String> {
     if query_wire.len() < 2 {
         return Err("DNS query is missing a transaction ID".to_string());
     }
     let endpoint = server.endpoint.trim().trim_start_matches("udp://");
     let addr: SocketAddr = if endpoint.contains(':') {
-        endpoint.parse().map_err(|e| format!("Invalid UDP DNS addr: {e}"))?
+        endpoint
+            .parse()
+            .map_err(|e| format!("Invalid UDP DNS addr: {e}"))?
     } else {
         format!("{endpoint}:53")
             .parse()
@@ -190,21 +290,30 @@ async fn forward_udp(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<
     } else {
         "[::]:0"
     };
-    let sock = UdpSocket::bind(bind_addr).await.map_err(|e| e.to_string())?;
-    sock.send_to(query_wire, addr).await.map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; 4096];
-    let (n, source) = tokio::time::timeout(DNS_IO_TIMEOUT, sock.recv_from(&mut buf))
+    let sock = UdpSocket::bind(bind_addr)
         .await
-        .map_err(|_| "UDP DNS timeout".to_string())?
         .map_err(|e| e.to_string())?;
-    buf.truncate(n);
-    if source != addr {
-        return Err("UDP DNS response came from an unexpected source".to_string());
+    let deadline = tokio::time::Instant::now() + DNS_IO_TIMEOUT;
+    tokio::time::timeout_at(deadline, sock.send_to(query_wire, addr))
+        .await
+        .map_err(|_| "UDP DNS send timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; MAX_DNS_WIRE_BYTES];
+    for _ in 0..16 {
+        let (n, source) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf))
+            .await
+            .map_err(|_| "UDP DNS timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        if source != addr
+            || n < 12
+            || buf[0..2] != query_wire[0..2]
+            || !matches_response(request, &buf[..n])
+        {
+            continue;
+        }
+        return Ok(buf[..n].to_vec());
     }
-    if buf.len() < 12 || buf[0..2] != query_wire[0..2] {
-        return Err("UDP DNS response has an invalid transaction ID".to_string());
-    }
-    Ok(buf)
+    Err("Too many unrelated UDP replies".into())
 }
 
 pub fn build_a_query(domain: &str, tx_id: u16) -> Result<Vec<u8>, String> {
@@ -226,9 +335,107 @@ pub fn build_a_query(domain: &str, tx_id: u16) -> Result<Vec<u8>, String> {
 pub async fn measure_server_latency(
     server: &DnsServerPreset,
     proxy_url: Option<&str>,
+    fallback: bool,
 ) -> Result<u64, String> {
     let query = build_a_query("example.com", 0x1337)?;
     let start = Instant::now();
-    let _ = forward_query(server, &query, proxy_url).await?;
+    let _ = forward_query(server, &query, proxy_url, fallback).await?;
     Ok(start.elapsed().as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::models::DnsSettings;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{body::Incoming, service::service_fn, Request, Response};
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn doh_loopback_reuse_and_fallback_policy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut server = DnsSettings::default().servers.remove(0);
+        server.protocol = DnsProtocol::Doh;
+        server.endpoint = format!("http://{}/dns-query", listener.local_addr().unwrap());
+        server.bootstrap_ip = None;
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        let mock = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let service = service_fn(|req: Request<Incoming>| async move {
+                        let mut wire = req.into_body().collect().await?.to_bytes().to_vec();
+                        wire[2] |= 0x80;
+                        Ok::<_, hyper::Error>(Response::new(Full::new(bytes::Bytes::from(wire))))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        let query = build_a_query("test.example", 123).unwrap();
+        let invalid_proxy = Some("http://[invalid");
+        assert!(forward_query(&server, &query, invalid_proxy, false)
+            .await
+            .is_err());
+        assert_eq!(accepted.load(Ordering::Relaxed), 0);
+        forward_query(&server, &query, invalid_proxy, true)
+            .await
+            .unwrap();
+        for id in 1..=32 {
+            let q = build_a_query("test.example", id).unwrap();
+            let wire = forward_query(&server, &q, None, false).await.unwrap();
+            assert_eq!(Message::from_vec(&wire).unwrap().id(), id);
+        }
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        reset_doh_clients();
+        forward_query(&server, &query, None, false).await.unwrap();
+        assert_eq!(accepted.load(Ordering::Relaxed), 2);
+        mock.abort();
+        let _ = mock.await;
+    }
+
+    #[tokio::test]
+    async fn doh_rejects_oversize_before_eof() {
+        for chunked in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let mock = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.read(&mut [0; 1024]).await.unwrap();
+                if chunked {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    stream.write_all(&vec![0; 65536]).await.unwrap();
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+                std::future::pending::<()>().await;
+                drop(stream);
+            });
+            let resp = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(read_doh(resp).await.unwrap_err(), "DoH response too large");
+            mock.abort();
+            let _ = mock.await;
+        }
+    }
 }
