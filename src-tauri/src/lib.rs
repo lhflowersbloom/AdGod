@@ -207,6 +207,7 @@ pub fn run() {
                     }
                     "quit" => {
                         let st = app.state::<AppState>();
+                        st.stats_db.flush_pending();
                         let _ = win_proxy::restore_system_proxy(&st.data_dir);
                         app.exit(0);
                     }
@@ -323,6 +324,8 @@ pub fn run() {
                     if !batch.is_empty() {
                         let _ = app_emit.emit("filtering-log-batch", &batch);
                     }
+                    // Flush low-volume traffic as well; high-volume traffic flushes at the batch threshold.
+                    stats_db.flush_pending();
                     tick_count += 1;
                     if tick_count % 14 == 0 {
                         let stats = stats_db.query_bundle("24h");
@@ -402,6 +405,7 @@ pub fn run() {
         if let RunEvent::Exit = event {
             state_for_exit.bridge.stop();
             state_for_exit.proxy.stop();
+            state_for_exit.stats_db.flush_pending();
             let _ = win_proxy::restore_system_proxy(&state_for_exit.data_dir);
             state_for_exit.reconcile_system_dns();
             state_for_exit.dns.stop_listener();

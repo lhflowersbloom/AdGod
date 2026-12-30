@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+const STATS_BATCH_SIZE: usize = 256;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HourlyPoint {
@@ -75,9 +77,22 @@ pub enum StatKind {
     DnsBlocked,
 }
 
+struct PendingStat {
+    bucket_hour: i64,
+    kind: StatKind,
+    company: String,
+    category: String,
+    app_name: String,
+    app_path: String,
+    domain: String,
+    bytes_saved: u64,
+}
+
 #[derive(Clone)]
 pub struct StatsDb {
     conn: Arc<Mutex<Connection>>,
+    pending: Arc<Mutex<Vec<PendingStat>>>,
+    flush_lock: Arc<Mutex<()>>,
 }
 
 impl StatsDb {
@@ -124,6 +139,8 @@ impl StatsDb {
         )?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            pending: Arc::new(Mutex::new(Vec::with_capacity(STATS_BATCH_SIZE))),
+            flush_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -137,62 +154,86 @@ impl StatsDb {
         domain: &str,
         bytes_saved: u64,
     ) {
-        let bucket = Utc::now().timestamp() / 3600;
-        let (ad, tr, th, dns, blocked) = match kind {
-            StatKind::Allowed => (0u64, 0u64, 0u64, 0u64, 0u64),
-            StatKind::AdBlocked => (1, 0, 0, 0, 1),
-            StatKind::TrackerBlocked => (0, 1, 0, 0, 1),
-            StatKind::ThreatBlocked => (0, 0, 1, 0, 1),
-            StatKind::DnsBlocked => (0, 0, 0, 1, 1),
+        let item = PendingStat {
+            bucket_hour: Utc::now().timestamp() / 3600,
+            kind,
+            company: company.to_owned(),
+            category: category.to_owned(),
+            app_name: app_name.to_owned(),
+            app_path: app_path.to_owned(),
+            domain: domain.to_owned(),
+            bytes_saved,
         };
-        let Ok(conn) = self.conn.lock() else {
+        let should_flush = if let Ok(mut pending) = self.pending.lock() {
+            pending.push(item);
+            pending.len() >= STATS_BATCH_SIZE
+        } else {
             return;
         };
-        let _ = conn.execute(
-            "INSERT INTO hourly_stats (bucket_hour, total_requests, ads_blocked, trackers_blocked, threats_blocked, dns_blocked, bytes_saved)
-             VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(bucket_hour) DO UPDATE SET
-               total_requests = total_requests + 1,
-               ads_blocked = ads_blocked + ?2,
-               trackers_blocked = trackers_blocked + ?3,
-               threats_blocked = threats_blocked + ?4,
-               dns_blocked = dns_blocked + ?5,
-               bytes_saved = bytes_saved + ?6",
-            params![bucket, ad as i64, tr as i64, th as i64, dns as i64, bytes_saved as i64],
-        );
+        if should_flush {
+            self.flush_pending();
+        }
+    }
 
-        let _ = conn.execute(
-            "INSERT INTO company_stats (bucket_hour, company, category, total_requests, blocked_requests, bytes_saved)
-             VALUES (?1, ?2, ?3, 1, ?4, ?5)
-             ON CONFLICT(bucket_hour, company) DO UPDATE SET
-               total_requests = total_requests + 1,
-               blocked_requests = blocked_requests + ?4,
-               bytes_saved = bytes_saved + ?5",
-            params![bucket, company, category, blocked as i64, bytes_saved as i64],
-        );
+    pub fn flush_pending(&self) {
+        let Ok(_flush_guard) = self.flush_lock.lock() else {
+            return;
+        };
+        let batch = if let Ok(mut pending) = self.pending.lock() {
+            if pending.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        } else {
+            return;
+        };
+        let Ok(mut conn) = self.conn.lock() else {
+            self.requeue(batch);
+            return;
+        };
+        let Ok(tx) = conn.transaction() else {
+            self.requeue(batch);
+            return;
+        };
+        let mut failed = false;
+        for item in &batch {
+            let (ad, tr, th, dns, blocked) = match item.kind {
+                StatKind::Allowed => (0u64, 0, 0, 0, 0),
+                StatKind::AdBlocked => (1, 0, 0, 0, 1),
+                StatKind::TrackerBlocked => (0, 1, 0, 0, 1),
+                StatKind::ThreatBlocked => (0, 0, 1, 0, 1),
+                StatKind::DnsBlocked => (0, 0, 0, 1, 1),
+            };
+            let result = tx.execute("INSERT INTO hourly_stats (bucket_hour, total_requests, ads_blocked, trackers_blocked, threats_blocked, dns_blocked, bytes_saved) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(bucket_hour) DO UPDATE SET total_requests = total_requests + 1, ads_blocked = ads_blocked + ?2, trackers_blocked = trackers_blocked + ?3, threats_blocked = threats_blocked + ?4, dns_blocked = dns_blocked + ?5, bytes_saved = bytes_saved + ?6", params![item.bucket_hour, ad as i64, tr as i64, th as i64, dns as i64, item.bytes_saved as i64])
+                .and_then(|_| tx.execute("INSERT INTO company_stats (bucket_hour, company, category, total_requests, blocked_requests, bytes_saved) VALUES (?1, ?2, ?3, 1, ?4, ?5) ON CONFLICT(bucket_hour, company) DO UPDATE SET total_requests = total_requests + 1, blocked_requests = blocked_requests + ?4, bytes_saved = bytes_saved + ?5", params![item.bucket_hour, item.company, item.category, blocked as i64, item.bytes_saved as i64]))
+                .and_then(|_| tx.execute("INSERT INTO app_stats (bucket_hour, app_name, app_path, total_requests, blocked_requests, bytes_saved) VALUES (?1, ?2, ?3, 1, ?4, ?5) ON CONFLICT(bucket_hour, app_name) DO UPDATE SET total_requests = total_requests + 1, blocked_requests = blocked_requests + ?4, bytes_saved = bytes_saved + ?5", params![item.bucket_hour, item.app_name, item.app_path, blocked as i64, item.bytes_saved as i64]))
+                .and_then(|_| tx.execute("INSERT INTO domain_stats (bucket_hour, domain, total_requests, blocked_requests, bytes_saved) VALUES (?1, ?2, 1, ?3, ?4) ON CONFLICT(bucket_hour, domain) DO UPDATE SET total_requests = total_requests + 1, blocked_requests = blocked_requests + ?3, bytes_saved = bytes_saved + ?4", params![item.bucket_hour, item.domain, blocked as i64, item.bytes_saved as i64]));
+            if let Err(err) = result {
+                tracing::warn!("Stats batch write failed; retaining batch: {err}");
+                failed = true;
+                break;
+            }
+        }
+        if failed {
+            let _ = tx.rollback();
+            self.requeue(batch);
+        } else if let Err(err) = tx.commit() {
+            tracing::warn!("Stats batch commit failed: {err}");
+            self.requeue(batch);
+        }
+    }
 
-        let _ = conn.execute(
-            "INSERT INTO app_stats (bucket_hour, app_name, app_path, total_requests, blocked_requests, bytes_saved)
-             VALUES (?1, ?2, ?3, 1, ?4, ?5)
-             ON CONFLICT(bucket_hour, app_name) DO UPDATE SET
-               total_requests = total_requests + 1,
-               blocked_requests = blocked_requests + ?4,
-               bytes_saved = bytes_saved + ?5",
-            params![bucket, app_name, app_path, blocked as i64, bytes_saved as i64],
-        );
-
-        let _ = conn.execute(
-            "INSERT INTO domain_stats (bucket_hour, domain, total_requests, blocked_requests, bytes_saved)
-             VALUES (?1, ?2, 1, ?3, ?4)
-             ON CONFLICT(bucket_hour, domain) DO UPDATE SET
-               total_requests = total_requests + 1,
-               blocked_requests = blocked_requests + ?3,
-               bytes_saved = bytes_saved + ?4",
-            params![bucket, domain, blocked as i64, bytes_saved as i64],
-        );
+    fn requeue(&self, mut batch: Vec<PendingStat>) {
+        if let Ok(mut pending) = self.pending.lock() {
+            batch.append(&mut *pending);
+            *pending = batch;
+        } else {
+            tracing::error!("Stats batch could not be requeued after SQLite failure");
+        }
     }
 
     pub fn query_bundle(&self, range: &str) -> StatisticsBundle {
+        self.flush_pending();
         let now_hour = Utc::now().timestamp() / 3600;
         let min_hour = match range {
             "24h" => now_hour - 23,
@@ -312,6 +353,12 @@ impl StatsDb {
     }
 
     pub fn clear(&self) {
+        let Ok(_flush_guard) = self.flush_lock.lock() else {
+            return;
+        };
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute_batch(
                 "DELETE FROM hourly_stats;
@@ -320,5 +367,82 @@ impl StatsDb {
                  DELETE FROM domain_stats;",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn test_db() -> (StatsDb, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("adgod_stats_{}.db", Uuid::new_v4()));
+        (StatsDb::open(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn batch_threshold_and_explicit_flush_preserve_counts() {
+        let (db, path) = test_db();
+        for _ in 0..255 {
+            db.record(
+                StatKind::Allowed,
+                "Example",
+                "General",
+                "test",
+                "",
+                "example.com",
+                0,
+            );
+        }
+        let conn = Connection::open(&path).unwrap();
+        let before: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(total_requests), 0) FROM hourly_stats",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 0);
+        drop(conn);
+
+        db.record(
+            StatKind::Allowed,
+            "Example",
+            "General",
+            "test",
+            "",
+            "example.com",
+            0,
+        );
+        assert_eq!(db.query_bundle("24h").overview.total_requests, 256);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn clear_does_not_resurrect_flushed_records() {
+        let (db, path) = test_db();
+        for _ in 0..256 {
+            db.record(
+                StatKind::AdBlocked,
+                "Example",
+                "Ads",
+                "test",
+                "",
+                "example.com",
+                128,
+            );
+        }
+        db.clear();
+        assert_eq!(db.query_bundle("24h").overview.total_requests, 0);
+        let conn = Connection::open(&path).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(total_requests), 0) FROM hourly_stats",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        let _ = std::fs::remove_file(path);
     }
 }
