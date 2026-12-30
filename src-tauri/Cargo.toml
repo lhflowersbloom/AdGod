@@ -86,3 +86,7 @@ opt-level = 3
 [[bench]]
 name = "perf_large_rules"
 harness = false
+
+[[bench]]
+name = "perf_cold_start"
+harness = false

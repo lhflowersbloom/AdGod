@@ -341,6 +341,14 @@ fn run_real_benchmark(files: &[PathBuf], requests: usize) {
     }
     samples.sort_unstable();
 
+    let reload_before = sample_memory();
+    let reload_started = Instant::now();
+    let reloaded_rules = engine.reload(&dataset.settings, &dataset.tmp_dir);
+    let reload_ms = reload_started.elapsed().as_secs_f64() * 1000.0;
+    let reload_after = sample_memory();
+    assert_eq!(reloaded_rules, dataset.expected_rules);
+    assert_eq!(engine.total_rules(), dataset.expected_rules);
+
     let mut out = serde_json::json!({
         "mode": "real_subscriptions",
         "sources": dataset.sources,
@@ -361,10 +369,64 @@ fn run_real_benchmark(files: &[PathBuf], requests: usize) {
         "after_private_bytes": mem_after.private_bytes,
         "private_delta_bytes": mem_after.private_bytes as i64 - mem_before.private_bytes as i64,
         "peak_ws_bytes": mem_after.peak_working_set,
+        "reload_ms": reload_ms,
+        "reload_before_ws_bytes": reload_before.working_set,
+        "reload_after_ws_bytes": reload_after.working_set,
+        "reload_after_private_bytes": reload_after.private_bytes,
+        "reload_private_delta_bytes": reload_after.private_bytes as i64 - reload_before.private_bytes as i64,
+        "reload_peak_ws_bytes": reload_after.peak_working_set,
     });
 
+    drop(engine);
+
+    {
+        let mut filter_set = FilterSet::new(true);
+        let opts = ParseOptions::default();
+        for text in &dataset.loaded_texts {
+            filter_set.add_filter_list(text.clone(), opts);
+        }
+        let raw_engine = Engine::new_with_filter_set(filter_set);
+        let ser_started = Instant::now();
+        let snapshot_bytes = raw_engine.serialize();
+        let snapshot_serialize_ms = ser_started.elapsed().as_secs_f64() * 1000.0;
+        let snapshot_len = snapshot_bytes.len();
+        drop(raw_engine);
+
+        let deser_before = sample_memory();
+        let deser_started = Instant::now();
+        let mut restored = Engine::default();
+        restored
+            .deserialize(&snapshot_bytes)
+            .expect("snapshot deserialize failed");
+        let snapshot_deserialize_ms = deser_started.elapsed().as_secs_f64() * 1000.0;
+        let deser_after = sample_memory();
+        black_box(&restored);
+        let deser_private_delta = deser_after.private_bytes as i64 - deser_before.private_bytes as i64;
+        drop(restored);
+        drop(snapshot_bytes);
+
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("snapshot_bytes".into(), serde_json::json!(snapshot_len));
+            obj.insert(
+                "snapshot_serialize_ms".into(),
+                serde_json::json!(snapshot_serialize_ms),
+            );
+            obj.insert(
+                "snapshot_deserialize_ms".into(),
+                serde_json::json!(snapshot_deserialize_ms),
+            );
+            obj.insert(
+                "snapshot_deserialize_private_delta_bytes".into(),
+                serde_json::json!(deser_private_delta),
+            );
+            obj.insert(
+                "snapshot_deserialize_peak_ws_bytes".into(),
+                serde_json::json!(deser_after.peak_working_set),
+            );
+        }
+    }
+
     if std::env::var("ADGOD_RULE_BENCH_COMPARE_DEBUG").as_deref() == Ok("1") {
-        drop(engine);
         let (no_debug_compile_ms, no_debug_private_delta, no_debug_peak_ws) =
             compare_no_debug_compile(&dataset.loaded_texts);
         if let Some(obj) = out.as_object_mut() {
@@ -383,6 +445,7 @@ fn run_real_benchmark(files: &[PathBuf], requests: usize) {
         }
     }
 
+    let _ = fs::remove_dir_all(&dataset.tmp_dir);
     println!("{out}");
 }
 
