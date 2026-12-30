@@ -10,11 +10,12 @@ use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +24,9 @@ struct RunningDns {
     cancel: CancellationToken,
     handles: Vec<JoinHandle<()>>,
 }
+
+type FlightKey = (u64, String, u16, String, String, String);
+type FlightResult = Result<Vec<u8>, String>;
 
 #[derive(Clone)]
 pub struct DnsService {
@@ -34,6 +38,7 @@ pub struct DnsService {
     running: Arc<AsyncMutex<Option<RunningDns>>>,
     stop_token: Arc<RwLock<CancellationToken>>,
     request_slots: Arc<Semaphore>,
+    flights: Arc<Mutex<HashMap<FlightKey, watch::Sender<Option<FlightResult>>>>>,
 }
 
 impl DnsService {
@@ -52,6 +57,7 @@ impl DnsService {
             running: Arc::new(AsyncMutex::new(None)),
             stop_token: Arc::new(RwLock::new(CancellationToken::new())),
             request_slots: Arc::new(Semaphore::new(512)),
+            flights: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -86,6 +92,9 @@ impl DnsService {
 
     pub fn clear_cache(&self) {
         self.cache.clear();
+        if let Ok(mut flights) = self.flights.lock() {
+            flights.clear();
+        }
     }
 
     pub fn is_domain_blocked(&self, domain: &str) -> Option<String> {
@@ -320,8 +329,8 @@ impl DnsService {
                     LogStatus::Allowed,
                     None,
                     "System DNS",
-                    &company,
-                    &category,
+                    company,
+                    category,
                     None,
                     Some("DNS Cache".to_string()),
                     vec!["Served from cache".to_string()],
@@ -332,35 +341,177 @@ impl DnsService {
             }
         }
 
-        match forward_query(&server, query_wire, proxy_url.as_deref()).await {
+        if !cache_enabled {
+            return self.finish_dns_response(
+                forward_query(&server, query_wire, proxy_url.as_deref())
+                    .await
+                    .map_err(|err| err.to_string()),
+                &query,
+                &domain,
+                qtype,
+                &company,
+                &category,
+                &server,
+                false,
+                generation,
+                start,
+                proto_label,
+                tx_id,
+            );
+        }
+
+        let flight_key = (
+            generation,
+            server.id.clone(),
+            qtype_u16,
+            domain.to_ascii_lowercase(),
+            proxy_url.clone().unwrap_or_default(),
+            format!(
+                "{:?}:{:?}:{}:{}",
+                req.op_code(),
+                query.query_class(),
+                req.recursion_desired(),
+                req.authentic_data()
+            ),
+        );
+        let registration = {
+            let mut flights = self.flights.lock().ok()?;
+            if let Some(sender) = flights.get(&flight_key) {
+                Some((sender.subscribe(), false))
+            } else if flights.len() >= 512 {
+                None
+            } else {
+                let (sender, receiver) = watch::channel(None);
+                flights.insert(flight_key.clone(), sender);
+                Some((receiver, true))
+            }
+        };
+        let Some((mut receiver, leader)) = registration else {
+            return self.finish_dns_response(
+                forward_query(&server, query_wire, proxy_url.as_deref())
+                    .await
+                    .map_err(|err| err.to_string()),
+                &query,
+                &domain,
+                qtype,
+                &company,
+                &category,
+                &server,
+                false,
+                generation,
+                start,
+                proto_label,
+                tx_id,
+            );
+        };
+
+        if leader {
+            let result = forward_query(&server, query_wire, proxy_url.as_deref())
+                .await
+                .map_err(|err| err.to_string());
+            if let Ok(mut flights) = self.flights.lock() {
+                if let Some(sender) = flights.remove(&flight_key) {
+                    let _ = sender.send(Some(result.clone()));
+                }
+            }
+            self.finish_dns_response(
+                result,
+                &query,
+                &domain,
+                qtype,
+                &company,
+                &category,
+                &server,
+                cache_enabled,
+                generation,
+                start,
+                proto_label,
+                tx_id,
+            )
+        } else {
+            let waited = tokio::time::timeout(Duration::from_secs(5), receiver.changed()).await;
+            let _ = waited;
+            let result = receiver.borrow().clone().unwrap_or_else(|| {
+                Err("DNS upstream flight ended without a result".to_string())
+            });
+            self.finish_dns_response(
+                result,
+                &query,
+                &domain,
+                qtype,
+                &company,
+                &category,
+                &server,
+                cache_enabled,
+                generation,
+                start,
+                proto_label,
+                tx_id,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_dns_response(
+        &self,
+        result: Result<Vec<u8>, String>,
+        query: &hickory_proto::op::Query,
+        domain: &str,
+        qtype: RecordType,
+        company: &str,
+        category: &str,
+        server: &DnsServerPreset,
+        cache_enabled: bool,
+        generation: u64,
+        start: Instant,
+        proto_label: &str,
+        tx_id: u16,
+    ) -> Option<Vec<u8>> {
+        match result {
             Ok(resp_wire) => {
-                if cache_enabled {
-                    let ttl = Message::from_vec(&resp_wire)
-                        .ok()
+                let parsed = Message::from_vec(&resp_wire).ok();
+                let cacheable = parsed.as_ref().is_some_and(|message| {
+                    matches!(
+                        message.response_code(),
+                        ResponseCode::NoError | ResponseCode::NXDomain
+                    ) && !message.truncated()
+                });
+                if cache_enabled && cacheable {
+                    let ttl = parsed
+                        .as_ref()
                         .and_then(|m| m.answers().iter().map(|r| r.ttl()).min())
                         .unwrap_or(60);
-                    self.cache
-                        .insert(generation, &domain, qtype_u16, resp_wire.clone(), ttl);
+                    self.cache.insert(
+                        generation,
+                        domain,
+                        qtype.into(),
+                        resp_wire.clone(),
+                        ttl,
+                    );
+                }
+                let mut response = resp_wire;
+                if response.len() >= 2 {
+                    response[0..2].copy_from_slice(&tx_id.to_be_bytes());
                 }
                 let dur = start.elapsed().as_millis() as u64;
                 self.log_bus.push(FilterLogEvent::new(
                     proto_label,
                     format!("{qtype:?}"),
-                    &domain,
-                    &domain,
+                    domain,
+                    domain,
                     "dns",
                     LogStatus::Allowed,
                     None,
                     "System DNS",
-                    &company,
-                    &category,
+                    company,
+                    category,
                     None,
-                    Some(server.name),
+                    Some(server.name.clone()),
                     vec![],
                     0,
                     dur,
                 ));
-                Some(resp_wire)
+                Some(response)
             }
             Err(err) => {
                 tracing::debug!("DNS upstream error for {domain}: {err}");
