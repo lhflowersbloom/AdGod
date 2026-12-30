@@ -2,6 +2,28 @@
 
 按版本记录面向用户的变化、升级注意事项和已知限制。安装和网络恢复步骤见 [README](README.md)。
 
+## [Unreleased]
+
+### 新增
+
+- 内置 10 项安全 Scriptlet（`+js(...)` 模板资源）：`noopjs`、`set-constant`、`abort-on-property-read`、`abort-on-property-write`、`no-setTimeout-if`、`no-setInterval-if`、`no-window-open-if`、`remove-attr`、`remove-class`、`addEventListener-defuser` 及常见别名；全部使用 `ResourceType::Template` 隔离（不可用于网络重定向）、无 `eval` / `new Function`，并支持 `#@#+js(...)` 例外规则。
+- 桌面端 DOM Shield 接入外部订阅中的域名元素隐藏规则，与内置及用户规则合并去重并设置上限（256 条），遵循 `#@#` 与 `~domain` 作用域。
+- 新增离线性能基准与验收工具集：`perf_large_rules`（支持真实订阅与内存/热重载/快照评估）、`perf_cold_start`（分阶段冷启动耗时与内存采样）、`scripts/soak-windows.ps1`（支持 `http` 与 `mixed`：HTTP/SSE/SOCKS5/HTTPS MITM/DNS 场景）、以及离线无头 Chrome HTTPS MITM + DOM 验收夹具（`src-tauri/examples/mitm_browser_lab.rs` 与 `scripts/verify-mitm-dom.mjs`）。
+
+### 改进
+
+- SQLite 统计写入改为 256 条内存批量事务写入，增加指数退避重试、待写队列上限、WAL 自动 checkpoint / 大小上限和按小时历史压缩维护；统计查询迁移至 `spawn_blocking`，并按数据版本与小时桶跳过空闲轮询。
+- DNS 服务新增 512 并发上限、按代际/域名/查询类型合并的 singleflight 未命中缓存、`clear_cache()` 代际隔离、UDP 来源地址与事务 ID 校验、TCP/DoT 超时与帧长限制；DoH 客户端按 endpoint/bootstrap/代理复用连接池并采用有界流式读取（禁止自动重定向和自动解压）。
+- 将白名单从重量级 `CompiledAdblock` 拆分为独立 `ArcSwap` 热状态；仅修改白名单或与代理无关的设置时，不再触发完整规则引擎重编译或重建上游 `reqwest::Client`。
+- 加固 Windows 原生 `GetExtendedTcpTable` 进程归因查找：补充边界检查、对齐校验、缓冲重试上限、精确元组匹配、IPv6 scope ID 网络字节序处理，并收敛至有界 `spawn_blocking`。
+- 收敛代理路径等待上限：首字节读取 5s、HTTP 请求头 30s、SOCKS5 协商总时限 10s、TLS 协商共享截止时间 10s；SOCKS5 调整为先完成解析再查询进程归属。
+- 为日志队列、文本字段与 stealth action 设置严格长度/数量边界，并在诊断与 soak 采样中暴露 `LogBus` 与 `StatsDb` 队列压力指标。
+
+### 修复
+
+- 修复桌面端 HTTPS MITM 仅注入域名级 Cosmetic CSS 而遗漏通用类/ID 选择器（如 `##.ad-banner`、`##.sponsored-ad`）的问题；改为单次解码 HTML 后结合 `hidden_class_id_selectors` 补齐通用隐藏规则，同时遵循 `generichide` 与 `#@#` 例外，未注入时保持原始压缩字节透传。
+- 修复剩余 Rustls deprecation 警告，达成 `cargo clippy --all-targets --offline --locked -- -D warnings` 零警告基线。
+
 ## [1.1.0] — 2026-12-30
 
 ### 升级提示
