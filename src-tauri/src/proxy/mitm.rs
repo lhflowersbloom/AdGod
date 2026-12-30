@@ -939,12 +939,149 @@ mod tests {
         run_loopback(true).await;
     }
 
+    async fn start_mock_https_origin() -> (u16, String, tokio::task::JoinHandle<()>) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType,
+            ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
+        };
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use time::{Duration as TimeDuration, OffsetDateTime};
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "AdGod Soak Mock Origin CA");
+        ca_params.distinguished_name = ca_dn;
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let now = OffsetDateTime::now_utc();
+        ca_params.not_before = now - TimeDuration::days(1);
+        ca_params.not_after = now + TimeDuration::days(30);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+
+        let mut leaf_params = CertificateParams::default();
+        let mut leaf_dn = DistinguishedName::new();
+        leaf_dn.push(DnType::CommonName, "mitm.adgod.test");
+        leaf_params.distinguished_name = leaf_dn;
+        leaf_params.subject_alt_names =
+            vec![SanType::DnsName("mitm.adgod.test".try_into().unwrap())];
+        leaf_params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        leaf_params.not_before = now - TimeDuration::days(1);
+        leaf_params.not_after = now + TimeDuration::days(7);
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let server_cfg = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .expect("TLS provider not initialized")
+                .clone(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(leaf_cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let io = TokioIo::new(tls);
+                        let svc = service_fn(|req: Request<Incoming>| async move {
+                            let uri = req.uri().to_string();
+                            if uri.contains("adgod-ad-test.js") {
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(200)
+                                        .body(
+                                            Full::new(Bytes::from_static(b"/* real ad */"))
+                                                .boxed_unsync(),
+                                        )
+                                        .unwrap(),
+                                )
+                            } else {
+                                let html = format!(
+                                    "<html><head><title>Mock</title></head><body>OK:{uri}</body></html>"
+                                );
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(200)
+                                        .header("content-type", "text/html; charset=utf-8")
+                                        .body(Full::new(Bytes::from(html)).boxed_unsync())
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            }
+        });
+        (port, ca_pem, handle)
+    }
+
+    async fn start_mock_dns_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        use hickory_proto::op::{Message, MessageType, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record};
+        use std::net::Ipv4Addr;
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                let Ok(req) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                let Some(query) = req.queries().first() else {
+                    continue;
+                };
+                let mut resp = Message::new();
+                resp.set_id(req.id());
+                resp.set_message_type(MessageType::Response);
+                resp.set_recursion_desired(true);
+                resp.set_recursion_available(true);
+                resp.set_response_code(ResponseCode::NoError);
+                resp.add_query(query.clone());
+                resp.add_answer(Record::from_rdata(
+                    query.name().clone(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+                ));
+                if let Ok(wire) = resp.to_vec() {
+                    let _ = socket.send_to(&wire, peer).await;
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn mixed_probes(
         client: &reqwest::Client,
         socks: &reqwest::Client,
+        https_client: &reqwest::Client,
+        dns: &DnsService,
         port: u16,
         round: usize,
-    ) -> (u128, u128, u128) {
+    ) -> (u128, u128, u128, u128, u128) {
+        use hickory_proto::op::{Message, ResponseCode};
+
         let sse = async {
             let start = Instant::now();
             let mut response = client.get(format!("http://127.0.0.1:{port}/slow-stream"))
@@ -968,14 +1105,103 @@ mod tests {
             assert!(body.contains(&format!("OK:/tunnel/{round}</body>")));
             start.elapsed().as_micros()
         };
-        let ((first, total), socks_us) = tokio::join!(sse, tunnel);
-        (first, total, socks_us)
+        let mitm = async {
+            let start = Instant::now();
+            for i in 0..7 {
+                let path = format!("/mitm/{round}/{i}");
+                let body = https_client
+                    .get(format!("https://mitm.adgod.test{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert!(body.contains("id=\"adgod-cosmetic\""));
+                assert!(body.contains("window.__mockExt=true;"));
+                assert!(body.contains(&format!("OK:{path}</body>")));
+            }
+            let ad_resp = https_client
+                .get("https://mitm.adgod.test/adgod-ad-test.js")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                ad_resp
+                    .headers()
+                    .get("x-adgod-blocked")
+                    .and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+            start.elapsed().as_micros()
+        };
+        let dns_probe = async {
+            let start = Instant::now();
+            let mut queries = Vec::with_capacity(16);
+            let miss_name = format!("soak-{round}.example");
+            for id in 1u16..=12 {
+                queries.push((miss_name.clone(), id, false));
+            }
+            for id in 101u16..=102 {
+                queries.push(("soak-hot.example".to_string(), id, false));
+            }
+            for id in 201u16..=202 {
+                queries.push(("doubleclick.net".to_string(), id, true));
+            }
+            let results = futures_util::future::join_all(queries.into_iter().map(
+                |(name, id, expect_blocked)| async move {
+                    let wire = crate::dns::upstream::build_a_query(&name, id).unwrap();
+                    let resp_wire = dns.handle_wire_query(&wire, "DNS-UDP").await.unwrap();
+                    let msg = Message::from_vec(&resp_wire).unwrap();
+                    assert_eq!(msg.id(), id);
+                    if expect_blocked {
+                        assert!(
+                            msg.response_code() == ResponseCode::NXDomain
+                                || !msg.answers().is_empty()
+                        );
+                        if msg.response_code() == ResponseCode::NoError {
+                            assert!(resp_wire.ends_with(&[0, 0, 0, 0]));
+                        }
+                    } else {
+                        assert_eq!(msg.response_code(), ResponseCode::NoError);
+                        assert!(!msg.answers().is_empty());
+                    }
+                },
+            ))
+            .await;
+            assert_eq!(results.len(), 16);
+            start.elapsed().as_micros()
+        };
+        let ((first, total), socks_us, mitm_us, dns_us) =
+            tokio::join!(sse, tunnel, mitm, dns_probe);
+        (first, total, socks_us, mitm_us, dns_us)
     }
 
     async fn run_loopback(benchmark: bool) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tmp = std::env::temp_dir().join(format!("adgod_proxy_e2e_{}", Uuid::new_v4()));
         fs::create_dir_all(tmp.join("filters")).unwrap();
+        let scenario = if benchmark {
+            std::env::var("ADGOD_SOAK_SCENARIO").unwrap_or_else(|_| "http".into())
+        } else {
+            "http".into()
+        };
+        if benchmark {
+            assert!(matches!(scenario.as_str(), "http" | "mixed"));
+        }
+        let is_mixed = benchmark && scenario == "mixed";
+        let mock_https = if is_mixed {
+            Some(start_mock_https_origin().await)
+        } else {
+            None
+        };
+        let mock_dns = if is_mixed {
+            Some(start_mock_dns_upstream().await)
+        } else {
+            None
+        };
 
         // 1. Start mock upstream HTTP server
         let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1151,7 +1377,16 @@ mod tests {
 
         // 2. Start AdGod proxy on ephemeral port
         let mut settings = AppSettings { protection_enabled: true, ..Default::default() };
-        settings.dns.enabled = false;
+        if let Some((dns_addr, _)) = &mock_dns {
+            settings.dns.enabled = true;
+            settings.dns.cache_enabled = true;
+            settings.dns.servers.truncate(1);
+            settings.dns.servers[0].protocol = crate::config::models::DnsProtocol::Udp;
+            settings.dns.servers[0].endpoint = dns_addr.to_string();
+            settings.dns.selected_server_id = settings.dns.servers[0].id.clone();
+        } else {
+            settings.dns.enabled = false;
+        }
         settings.network.https_browsers_only = false;
         settings.extensions.push(parse_userscript(
             "t-ext".into(),
@@ -1164,17 +1399,40 @@ mod tests {
         let log_bus = LogBus::new();
         let stats_db = StatsDb::open(&tmp.join("stats.db")).unwrap();
         let dns = DnsService::new(&settings, &tmp, log_bus.clone(), stats_db.clone());
+        let dns_for_soak = dns.clone();
         let ca = CertificateAuthority::load_or_create(&tmp).unwrap();
-        ca.set_installed_for_test(false);
+        ca.set_installed_for_test(is_mixed);
+        let upstream_direct = if let Some((https_port, origin_ca_pem, _)) = &mock_https {
+            reqwest::Client::builder()
+                .no_proxy()
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .add_root_certificate(
+                    reqwest::Certificate::from_pem(origin_ca_pem.as_bytes()).unwrap(),
+                )
+                .resolve(
+                    "mitm.adgod.test",
+                    SocketAddr::from(([127, 0, 0, 1], *https_port)),
+                )
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(30))
+                .danger_accept_invalid_certs(false)
+                .build()
+                .unwrap()
+        } else {
+            ProxyContext::build_direct_client(dns.clone())
+        };
         let ctx = ProxyContext {
             data_dir: tmp.clone(),
             settings: Arc::new(RwLock::new(settings.clone())),
             adblock,
             browsing_security: bs,
-            dns: dns.clone(),
+            dns,
             log_bus: log_bus.clone(),
             stats_db: stats_db.clone(),
-            upstream_direct: ProxyContext::build_direct_client(dns),
+            upstream_direct,
             upstream_proxied: Arc::new(arc_swap::ArcSwap::from_pointee(
                 ProxyContext::build_proxied_client(&settings),
             )),
@@ -1217,14 +1475,26 @@ mod tests {
             let rounds = std::env::var("ADGOD_SOAK_ROUNDS")
                 .map(|s| s.parse::<usize>().expect("invalid soak rounds")).unwrap_or(1);
             assert!((1..=360).contains(&rounds));
-            let scenario = std::env::var("ADGOD_SOAK_SCENARIO").unwrap_or_else(|_| "http".into());
-            assert!(matches!(scenario.as_str(), "http" | "mixed"));
-            let socks = (scenario == "mixed").then(|| {
+            let socks = is_mixed.then(|| {
                 reqwest::Client::builder()
                     .proxy(reqwest::Proxy::all(format!("socks5://127.0.0.1:{proxy_port}")).unwrap())
                     .pool_max_idle_per_host(0) // One tunnel and one log per round.
                     .timeout(Duration::from_secs(10))
                     .build().unwrap()
+            });
+            let https_client = is_mixed.then(|| {
+                reqwest::Client::builder()
+                    .no_gzip()
+                    .no_brotli()
+                    .no_deflate()
+                    .add_root_certificate(
+                        reqwest::Certificate::from_pem(ca_for_test.cert_pem().as_bytes()).unwrap(),
+                    )
+                    .proxy(reqwest::Proxy::https(format!("http://127.0.0.1:{proxy_port}")).unwrap())
+                    .pool_max_idle_per_host(0)
+                    .timeout(Duration::from_secs(15))
+                    .build()
+                    .unwrap()
             });
             let mut cadence = tokio::time::interval(Duration::from_secs(5));
             cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1246,8 +1516,15 @@ mod tests {
                 }).buffer_unordered(16).collect::<Vec<_>>();
                 let burst = async { (requests.await, start.elapsed()) };
                 let ((mut times, elapsed), extra) = tokio::time::timeout(Duration::from_secs(60), async {
-                    if let Some(socks) = &socks {
-                        let probes = mixed_probes(&client, socks, mock_port, round);
+                    if let (Some(socks), Some(https_client)) = (&socks, &https_client) {
+                        let probes = mixed_probes(
+                            &client,
+                            socks,
+                            https_client,
+                            &dns_for_soak,
+                            mock_port,
+                            round,
+                        );
                         let (result, metrics) = tokio::join!(burst, probes);
                         (result, Some(metrics))
                     } else {
@@ -1258,11 +1535,13 @@ mod tests {
                 assert_eq!(times.len(), 512);
                 if round % 60 == 0 { stats_db.compact_history().unwrap(); }
                 let total = stats_db.query_bundle("all").overview.total_requests;
-                let mixed_rounds = if socks.is_some() { round } else { 0 };
-                assert_eq!(total, (512 * round + mixed_rounds) as u64);
+                let expected_stats = if is_mixed { 523 * round } else { 512 * round };
+                assert_eq!(total, expected_stats as u64);
                 drained += log_bus.drain_pending().len();
-                // SSE contributes a stat and a log; allowed SOCKS5 only adds a log.
-                assert_eq!(drained, 512 * round + 2 * mixed_rounds);
+                // Mixed adds SSE (1 stat, 1 log), SOCKS5 (0 stats, 1 log),
+                // HTTPS MITM (8 stats, 8 logs), and DNS (2 blocked stats, 16 logs).
+                let expected_logs = if is_mixed { 538 * round } else { 512 * round };
+                assert_eq!(drained, expected_logs);
                 let log_metrics = log_bus.metrics();
                 let db_metrics = stats_db.metrics();
                 for metrics in [&log_metrics, &db_metrics] {
@@ -1271,6 +1550,7 @@ mod tests {
                 }
                 assert_eq!(db_metrics["droppedRequeue"], 0);
                 assert_eq!(db_metrics["flushFailures"], 0);
+                let dns_cache = is_mixed.then(|| dns_for_soak.cache_stats());
                 let size = |file| fs::metadata(tmp.join(file)).map_or(0, |m| m.len());
                 eprintln!("sample {}", serde_json::json!({
                     "round": round, "requests": total, "logs": drained,
@@ -1279,6 +1559,9 @@ mod tests {
                     "burst_rps": 512.0 / elapsed.as_secs_f64(),
                     "scenario": scenario, "sse_first_us": extra.map(|m| m.0),
                     "sse_total_us": extra.map(|m| m.1), "socks5_us": extra.map(|m| m.2),
+                    "mitm_us": extra.map(|m| m.3), "dns_us": extra.map(|m| m.4),
+                    "dns_cache_hits": dns_cache.as_ref().map(|s| s.hits),
+                    "dns_cache_misses": dns_cache.as_ref().map(|s| s.misses),
                     "p50_us": times[255].as_micros(), "p95_us": times[486].as_micros(),
                     "p99_us": times[506].as_micros()
                 }));
@@ -1287,7 +1570,15 @@ mod tests {
             server.stop();
             origin.abort();
             let _ = origin.await;
-            drop((client, server, ctx, stats_db));
+            if let Some((_, _, h)) = mock_https {
+                h.abort();
+                let _ = h.await;
+            }
+            if let Some((_, h)) = mock_dns {
+                h.abort();
+                let _ = h.await;
+            }
+            drop((client, https_client, socks, server, ctx, stats_db));
             let _ = fs::remove_dir_all(&tmp);
             return;
         }

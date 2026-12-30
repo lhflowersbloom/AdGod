@@ -109,8 +109,8 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 $scenarioKey = $Scenario.ToLowerInvariant()
 $roundsOverride = $PSBoundParameters.ContainsKey('Rounds')
 $totalRounds = if ($roundsOverride) { $Rounds } else { 12 * $Minutes }
-$requestsPerRound = if ($scenarioKey -eq 'mixed') { 513 } else { 512 }
-$logsPerRound = if ($scenarioKey -eq 'mixed') { 514 } else { 512 }
+$requestsPerRound = if ($scenarioKey -eq 'mixed') { 523 } else { 512 }
+$logsPerRound = if ($scenarioKey -eq 'mixed') { 538 } else { 512 }
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = $exe
 $start.WorkingDirectory = Split-Path $manifest
@@ -139,6 +139,10 @@ try {
         $sseFirstUs = Get-PropValue $s 'sse_first_us'
         $sseTotalUs = Get-PropValue $s 'sse_total_us'
         $socks5Us = Get-PropValue $s 'socks5_us'
+        $mitmUs = Get-PropValue $s 'mitm_us'
+        $dnsUs = Get-PropValue $s 'dns_us'
+        $dnsCacheHits = Get-PropValue $s 'dns_cache_hits'
+        $dnsCacheMisses = Get-PropValue $s 'dns_cache_misses'
         $sampleScenario = Get-PropValue $s 'scenario'
         if ($null -eq $sampleScenario -or "$sampleScenario".ToLowerInvariant() -ne $scenarioKey) {
             throw "Sample scenario mismatch: expected $scenarioKey, got $sampleScenario"
@@ -150,10 +154,10 @@ try {
             throw 'Sample latency mismatch'
         }
         if ($scenarioKey -eq 'mixed') {
-            if (!(Test-NonNegativeNumber $sseFirstUs) -or !(Test-NonNegativeNumber $sseTotalUs) -or !(Test-NonNegativeNumber $socks5Us) -or [double]$sseTotalUs -lt [double]$sseFirstUs) {
+            if (!(Test-NonNegativeNumber $sseFirstUs) -or !(Test-NonNegativeNumber $sseTotalUs) -or !(Test-NonNegativeNumber $socks5Us) -or !(Test-NonNegativeNumber $mitmUs) -or !(Test-NonNegativeNumber $dnsUs) -or [double]$sseTotalUs -lt [double]$sseFirstUs) {
                 throw 'Mixed sample metric mismatch'
             }
-        } elseif ($null -ne $sseFirstUs -or $null -ne $sseTotalUs -or $null -ne $socks5Us) {
+        } elseif ($null -ne $sseFirstUs -or $null -ne $sseTotalUs -or $null -ne $socks5Us -or $null -ne $mitmUs -or $null -ne $dnsUs) {
             throw 'Unexpected mixed sample metrics'
         }
         $logBus = Get-PropValue $s 'log_bus'
@@ -173,6 +177,10 @@ try {
             $row['sseFirstUs'] = $sseFirstUs
             $row['sseTotalUs'] = $sseTotalUs
             $row['socks5Us'] = $socks5Us
+            $row['mitmUs'] = $mitmUs
+            $row['dnsUs'] = $dnsUs
+            $row['dnsCacheHits'] = $dnsCacheHits
+            $row['dnsCacheMisses'] = $dnsCacheMisses
         }
         $row['workingSet'] = $proc.WorkingSet64
         $row['privateBytes'] = $proc.PrivateMemorySize64
@@ -258,7 +266,7 @@ foreach ($p in @('workingSet','privateBytes','handles','threads','walBytes','p95
     $measureProps.Add($p)
 }
 if ($samples.Count -gt 0) {
-    foreach ($p in @('sseFirstUs','sseTotalUs','socks5Us','shmBytes','logBusPendingHighWater','logBusDroppedPending','logBusEvictedHistory','statsDbPendingHighWater','statsDbDroppedPending','statsDbDroppedRequeue','statsDbFlushCommits','statsDbFlushFailures')) {
+    foreach ($p in @('sseFirstUs','sseTotalUs','socks5Us','mitmUs','dnsUs','shmBytes','logBusPendingHighWater','logBusDroppedPending','logBusEvictedHistory','statsDbPendingHighWater','statsDbDroppedPending','statsDbDroppedRequeue','statsDbFlushCommits','statsDbFlushFailures')) {
         if ('' -ne "$(Get-PropValue $samples[0] $p)") { $measureProps.Add($p) }
     }
 }
