@@ -179,7 +179,10 @@ impl ProxyServer {
             }
         }
 
-        let proc_info = self.proc_lookup.lookup(peer_addr);
+        let proc_info = self
+            .proc_lookup
+            .lookup(peer_addr, stream.local_addr().ok())
+            .await;
         let io = TokioIo::new(stream);
         let srv = self.clone();
 
@@ -218,7 +221,10 @@ impl ProxyServer {
         proxy_port: u16,
     ) {
         let start = Instant::now();
-        let proc_info = self.proc_lookup.lookup(peer_addr);
+        let proc_info = self
+            .proc_lookup
+            .lookup(peer_addr, stream.local_addr().ok())
+            .await;
 
         // RFC 1928 Greeting
         let mut hdr = [0u8; 2];
