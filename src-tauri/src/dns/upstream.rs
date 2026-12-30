@@ -218,7 +218,13 @@ async fn forward_dot(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<
     let connector = CONNECTOR.get_or_init(|| {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder()
+    let tls_cfg = ClientConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .expect("TLS provider not initialized"),
+    )
+        .with_safe_default_protocol_versions()
+        .expect("valid TLS protocol versions")
             .with_root_certificates(root_store)
             .with_no_client_auth();
         TlsConnector::from(Arc::new(tls_cfg))
@@ -406,7 +412,7 @@ mod tests {
             let url = format!("http://{}/", listener.local_addr().unwrap());
             let mock = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                stream.read(&mut [0; 1024]).await.unwrap();
+                assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
                 if chunked {
                     stream
                         .write_all(

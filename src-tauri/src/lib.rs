@@ -313,6 +313,21 @@ pub fn run() {
                 }
             });
 
+            let maintenance = state_for_setup.stats_db.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let db = maintenance.clone();
+                    if let Err(err) = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = db.compact_history() {
+                            tracing::warn!("Statistics maintenance failed: {err}");
+                        }
+                    }).await {
+                        tracing::warn!("Statistics maintenance task failed: {err}");
+                    }
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+            });
+
             // 4. Batched filtering log & stats emitter (every 150ms)
             let app_emit = app.handle().clone();
             let log_bus = state_for_setup.log_bus.clone();

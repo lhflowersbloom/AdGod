@@ -7,7 +7,6 @@ use std::time::Duration;
 
 const STATS_BATCH_SIZE: usize = 256;
 const RETENTION_HOURS: i64 = 30 * 24;
-const RETENTION_BATCH_INTERVAL: u64 = 240;
 const MAX_PENDING_STATS: usize = 8192;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,7 +96,6 @@ pub struct StatsDb {
     conn: Arc<Mutex<Connection>>,
     pending: Arc<Mutex<Vec<PendingStat>>>,
     flush_lock: Arc<Mutex<()>>,
-    flush_count: Arc<Mutex<u64>>,
     next_retry_at: Arc<Mutex<Option<std::time::Instant>>>,
     retry_delay: Arc<Mutex<Duration>>,
 }
@@ -109,6 +107,7 @@ impl StatsDb {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA journal_size_limit = 16777216;
              CREATE TABLE IF NOT EXISTS hourly_stats (
                  bucket_hour INTEGER PRIMARY KEY,
                  total_requests INTEGER NOT NULL DEFAULT 0,
@@ -149,7 +148,6 @@ impl StatsDb {
             conn: Arc::new(Mutex::new(conn)),
             pending: Arc::new(Mutex::new(Vec::with_capacity(STATS_BATCH_SIZE))),
             flush_lock: Arc::new(Mutex::new(())),
-            flush_count: Arc::new(Mutex::new(0)),
             next_retry_at: Arc::new(Mutex::new(None)),
             retry_delay: Arc::new(Mutex::new(Duration::from_secs(1))),
         })
@@ -177,8 +175,7 @@ impl StatsDb {
         };
         let should_flush = if let Ok(mut pending) = self.pending.lock() {
             if pending.len() >= MAX_PENDING_STATS {
-                pending.remove(0);
-                tracing::warn!("Stats pending queue reached its limit; dropping oldest entry");
+                return;
             }
             pending.push(item);
             pending.len() >= STATS_BATCH_SIZE
@@ -191,12 +188,12 @@ impl StatsDb {
     }
 
     pub fn flush_pending(&self) {
-        if let Ok(next) = self.next_retry_at.lock() {
-            if next.is_some_and(|at| at > std::time::Instant::now()) { return; }
-        }
         let Ok(_flush_guard) = self.flush_lock.lock() else {
             return;
         };
+        if let Ok(next) = self.next_retry_at.lock() {
+            if next.is_some_and(|at| at > std::time::Instant::now()) { return; }
+        }
         let batch = if let Ok(mut pending) = self.pending.lock() {
             if pending.is_empty() {
                 return;
@@ -211,6 +208,7 @@ impl StatsDb {
         };
         let Ok(tx) = conn.transaction() else {
             self.requeue(batch);
+            self.schedule_retry();
             return;
         };
         let mut failed = false;
@@ -240,13 +238,9 @@ impl StatsDb {
             tracing::warn!("Stats batch commit failed: {err}");
             self.requeue(batch);
             self.schedule_retry();
-        } else if let Ok(mut count) = self.flush_count.lock() {
+        } else {
             if let Ok(mut next) = self.next_retry_at.lock() { *next = None; }
             if let Ok(mut delay) = self.retry_delay.lock() { *delay = Duration::from_secs(1); }
-            *count += 1;
-            if *count % RETENTION_BATCH_INTERVAL == 0 {
-                self.prune_old_rows();
-            }
         }
     }
 
@@ -257,20 +251,51 @@ impl StatsDb {
         *delay = (*delay * 2).min(Duration::from_secs(30));
     }
 
-    fn prune_old_rows(&self) {
-        let cutoff = Utc::now().timestamp() / 3600 - RETENTION_HOURS;
-        if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute("DELETE FROM hourly_stats WHERE bucket_hour < ?1", params![cutoff]);
-            let _ = conn.execute("DELETE FROM company_stats WHERE bucket_hour < ?1", params![cutoff]);
-            let _ = conn.execute("DELETE FROM app_stats WHERE bucket_hour < ?1", params![cutoff]);
-            let _ = conn.execute("DELETE FROM domain_stats WHERE bucket_hour < ?1", params![cutoff]);
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    // Only the all-time ranking reads bucket 0. Keep the hourly timeline intact.
+    pub fn compact_history(&self) -> rusqlite::Result<()> {
+        let cutoff = Utc::now().timestamp() / 3600 - RETENTION_HOURS + 1;
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO hourly_stats (bucket_hour,total_requests,ads_blocked,trackers_blocked,threats_blocked,dns_blocked,bytes_saved)
+             SELECT 0,SUM(total_requests),SUM(ads_blocked),SUM(trackers_blocked),SUM(threats_blocked),SUM(dns_blocked),SUM(bytes_saved)
+             FROM hourly_stats WHERE bucket_hour > 0 AND bucket_hour < ?1
+             ON CONFLICT(bucket_hour) DO UPDATE SET
+               total_requests=total_requests+excluded.total_requests,
+               ads_blocked=ads_blocked+excluded.ads_blocked,
+               trackers_blocked=trackers_blocked+excluded.trackers_blocked,
+               threats_blocked=threats_blocked+excluded.threats_blocked,
+               dns_blocked=dns_blocked+excluded.dns_blocked,
+               bytes_saved=bytes_saved+excluded.bytes_saved",
+            [cutoff],
+        )?;
+        tx.execute("DELETE FROM hourly_stats WHERE bucket_hour > 0 AND bucket_hour < ?1", [cutoff])?;
+        for (table, key, meta) in [
+            ("company_stats", "company", "category"),
+            ("app_stats", "app_name", "app_path"),
+            ("domain_stats", "domain", ""),
+        ] {
+            let (columns, extra, update) = if meta.is_empty() {
+                (String::new(), String::new(), String::new())
+            } else {
+                (format!(",{meta}"), format!(",MAX({meta})"), format!(",{meta}=MAX({meta},excluded.{meta})"))
+            };
+            tx.execute(&format!("INSERT INTO {table} (bucket_hour,{key}{columns},total_requests,blocked_requests,bytes_saved)
+                SELECT 0,{key}{extra},SUM(total_requests),SUM(blocked_requests),SUM(bytes_saved)
+                FROM {table} WHERE bucket_hour > 0 AND bucket_hour < ?1 GROUP BY {key}
+                ON CONFLICT(bucket_hour,{key}) DO UPDATE SET
+                    total_requests=total_requests+excluded.total_requests,
+                    blocked_requests=blocked_requests+excluded.blocked_requests,
+                    bytes_saved=bytes_saved+excluded.bytes_saved{update}"), [cutoff])?;
+            tx.execute(&format!("DELETE FROM {table} WHERE bucket_hour > 0 AND bucket_hour < ?1"), [cutoff])?;
         }
+        tx.commit()
     }
 
     fn requeue(&self, mut batch: Vec<PendingStat>) {
         if let Ok(mut pending) = self.pending.lock() {
             batch.append(&mut *pending);
+            batch.truncate(MAX_PENDING_STATS);
             *pending = batch;
         } else {
             tracing::error!("Stats batch could not be requeued after SQLite failure");
@@ -401,19 +426,24 @@ impl StatsDb {
         let Ok(_flush_guard) = self.flush_lock.lock() else {
             return;
         };
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.clear();
-        }
-        if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute_batch(
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut conn) = self.conn.lock() {
+            let result = conn.transaction().and_then(|tx| {
+                tx.execute_batch(
                 "DELETE FROM hourly_stats;
                  DELETE FROM company_stats;
                  DELETE FROM app_stats;
                  DELETE FROM domain_stats;",
-            );
-        }
-        if let Ok(mut count) = self.flush_count.lock() {
-            *count = 0;
+                )?;
+                tx.commit()
+            });
+            if let Err(err) = result {
+                tracing::warn!("Failed to clear statistics: {err}");
+                return;
+            }
+            pending.clear();
+            *self.next_retry_at.lock().unwrap() = None;
+            *self.retry_delay.lock().unwrap() = Duration::from_secs(1);
         }
     }
 }
@@ -426,6 +456,42 @@ mod tests {
     fn test_db() -> (StatsDb, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("adgod_stats_{}.db", Uuid::new_v4()));
         (StatsDb::open(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn maintenance_preserves_all_time_and_recent_counts() {
+        let db = StatsDb::open(Path::new(":memory:")).unwrap();
+        let now = Utc::now().timestamp() / 3600;
+        for hour in [now-800, now-721, now] {
+            db.record(StatKind::DnsBlocked, "c", "d", "a", "p", "example.test", 42);
+            db.pending.lock().unwrap()[0].bucket_hour = hour;
+            db.flush_pending();
+            db.compact_history().unwrap();
+        }
+        db.compact_history().unwrap();
+        for (range,n) in [("all",3),("30d",1)] {
+            let b = db.query_bundle(range);
+            assert_eq!(b.overview.total_requests, n);
+            assert_eq!(b.companies[0].blocked_requests, n);
+            assert_eq!(b.apps[0].total_requests, n);
+            assert_eq!(b.domains[0].bytes_saved, 42*n);
+        }
+        let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM domain_stats", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows,2);
+    }
+
+    #[test]
+    fn flush_past_240_batches_does_not_stall() {
+        let (tx,rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let db = StatsDb::open(Path::new(":memory:")).unwrap();
+            for _ in 0..250 {
+                db.record(StatKind::Allowed,"c","d","a","p","example.test",0);
+                db.flush_pending();
+            }
+            tx.send(db.query_bundle("all").overview.total_requests).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(),250);
     }
 
     #[test]
@@ -463,7 +529,8 @@ mod tests {
             0,
         );
         assert_eq!(db.query_bundle("24h").overview.total_requests, 256);
-        let _ = std::fs::remove_file(path);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -491,6 +558,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 0);
-        let _ = std::fs::remove_file(path);
+        drop(conn);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -18,7 +18,7 @@ use time::{Duration, OffsetDateTime};
 fn protect_private_key(raw: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
-    let mut input = CRYPT_INTEGER_BLOB {
+    let input = CRYPT_INTEGER_BLOB {
         cbData: raw.len() as u32,
         pbData: raw.as_ptr() as *mut u8,
     };

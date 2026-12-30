@@ -805,12 +805,29 @@ mod tests {
     #[tokio::test]
     async fn singleflight_100_ids_one_datagram() {
         let (svc, socket) = fixture().await;
+        run_burst(&svc, &socket).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "offline UDP benchmark"]
+    async fn perf_dns_bursts() {
+        let (svc, socket) = fixture().await;
+        let mut times = Vec::new();
+        for _ in 0..100 {
+            svc.clear_cache();
+            times.push(run_burst(&svc, &socket).await);
+        }
+        times.sort_unstable();
+        eprintln!("100 x 100 queries: batch p50={:?} p99={:?}", times[49], times[98]);
+    }
+
+    async fn run_burst(svc: &DnsService, socket: &UdpSocket) -> Duration {
         let start = Instant::now();
         let mut queries = Box::pin(futures_util::future::join_all(
-            (1..=100).map(|id| ask(&svc, id)),
+            (1..=100).map(|id| ask(svc, id)),
         ));
         let packet = tokio::select! {
-            packet = receive(&socket) => packet,
+            packet = receive(socket) => packet,
             _ = &mut queries => panic!("completed before mock response"),
         };
         assert_eq!(svc.cache_stats().misses, 100);
@@ -819,25 +836,22 @@ mod tests {
         socket.send_to(&msg.to_vec().unwrap(), *peer).await.unwrap();
         let mut wrong = msg.clone();
         wrong.set_id(999);
-        reply(&socket, (wrong, *peer), ResponseCode::ServFail).await;
-        reply(&socket, packet, ResponseCode::NoError).await;
+        reply(socket, (wrong, *peer), ResponseCode::ServFail).await;
+        reply(socket, packet, ResponseCode::NoError).await;
         let answers = tokio::time::timeout(Duration::from_secs(2), queries)
             .await
             .unwrap();
         assert!(answers
             .iter()
             .all(|m| m.response_code() == ResponseCode::NoError));
-        assert_eq!(ask(&svc, 101).await.response_code(), ResponseCode::NoError);
+        assert_eq!(ask(svc, 101).await.response_code(), ResponseCode::NoError);
         assert_eq!(svc.cache_stats().hits, 1);
         assert_eq!(
             socket.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
         assert!(svc.flights.lock().unwrap().is_empty());
-        eprintln!(
-            "100 concurrent queries, one upstream datagram, plus cache hit: {:?}",
-            start.elapsed()
-        );
+        start.elapsed()
     }
 
     #[tokio::test]
