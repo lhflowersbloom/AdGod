@@ -11,7 +11,7 @@ pub struct ProcessInfo {
 
 #[derive(Clone)]
 pub struct ProcessLookup {
-    cache: Arc<DashMap<u16, (ProcessInfo, Instant)>>,
+    cache: Arc<DashMap<SocketAddr, (ProcessInfo, Instant)>>,
 }
 
 impl Default for ProcessLookup {
@@ -28,8 +28,7 @@ impl ProcessLookup {
     }
 
     pub fn lookup(&self, peer_addr: SocketAddr) -> ProcessInfo {
-        let port = peer_addr.port();
-        if let Some(entry) = self.cache.get(&port) {
+        if let Some(entry) = self.cache.get(&peer_addr) {
             if entry.1.elapsed() < Duration::from_secs(5) {
                 return entry.0.clone();
             }
@@ -39,8 +38,8 @@ impl ProcessLookup {
             exe_name: "Unknown App".to_string(),
             exe_path: String::new(),
         });
-        self.cache.insert(port, (info.clone(), Instant::now()));
-        if self.cache.len() > 2048 {
+        self.cache.insert(peer_addr, (info.clone(), Instant::now()));
+        if self.cache.len() > 2048 && self.cache.len() % 128 == 0 {
             self.cache.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(10));
         }
         info

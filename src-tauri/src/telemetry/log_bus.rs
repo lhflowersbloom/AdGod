@@ -5,6 +5,17 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const MAX_LOG_ENTRIES: usize = 5000;
+const MAX_PENDING_ENTRIES: usize = 1000;
+const MAX_URL_BYTES: usize = 2048;
+const MAX_TEXT_BYTES: usize = 512;
+const MAX_ACTIONS: usize = 16;
+
+fn truncate_text(value: String, max_bytes: usize) -> String {
+    if value.len() <= max_bytes { return value; }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) { end -= 1; }
+    format!("{}…", &value[..end])
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -62,17 +73,17 @@ impl FilterLogEvent {
             timestamp_ms: Utc::now().timestamp_millis(),
             protocol: protocol.into(),
             method: method.into(),
-            url: url.into(),
-            domain: domain.into(),
-            request_type: request_type.into(),
+            url: truncate_text(url.into(), MAX_URL_BYTES),
+            domain: truncate_text(domain.into(), MAX_TEXT_BYTES),
+            request_type: truncate_text(request_type.into(), MAX_TEXT_BYTES),
             status,
             status_code,
-            app_name: app_name.into(),
-            company: company.into(),
-            category: category.into(),
-            rule,
-            filter_list,
-            stealth_actions,
+            app_name: truncate_text(app_name.into(), MAX_TEXT_BYTES),
+            company: truncate_text(company.into(), MAX_TEXT_BYTES),
+            category: truncate_text(category.into(), MAX_TEXT_BYTES),
+            rule: rule.map(|v| truncate_text(v, MAX_TEXT_BYTES)),
+            filter_list: filter_list.map(|v| truncate_text(v, MAX_TEXT_BYTES)),
+            stealth_actions: stealth_actions.into_iter().take(MAX_ACTIONS).map(|v| truncate_text(v, MAX_TEXT_BYTES)).collect(),
             bytes_saved,
             duration_ms,
         }
@@ -107,7 +118,7 @@ impl LogBus {
             hist.push_front(event.clone());
         }
         if let Ok(mut pend) = self.pending.lock() {
-            if pend.len() < 1000 {
+            if pend.len() < MAX_PENDING_ENTRIES {
                 pend.push(event);
             }
         }
@@ -125,7 +136,7 @@ impl LogBus {
 
     pub fn snapshot(&self, limit: usize) -> Vec<FilterLogEvent> {
         if let Ok(hist) = self.history.lock() {
-            return hist.iter().take(limit.max(1)).cloned().collect();
+            return hist.iter().take(limit.clamp(1, MAX_LOG_ENTRIES)).cloned().collect();
         }
         Vec::new()
     }

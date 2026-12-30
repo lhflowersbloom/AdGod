@@ -3,8 +3,12 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const STATS_BATCH_SIZE: usize = 256;
+const RETENTION_HOURS: i64 = 30 * 24;
+const RETENTION_BATCH_INTERVAL: u64 = 240;
+const MAX_PENDING_STATS: usize = 8192;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +97,9 @@ pub struct StatsDb {
     conn: Arc<Mutex<Connection>>,
     pending: Arc<Mutex<Vec<PendingStat>>>,
     flush_lock: Arc<Mutex<()>>,
+    flush_count: Arc<Mutex<u64>>,
+    next_retry_at: Arc<Mutex<Option<std::time::Instant>>>,
+    retry_delay: Arc<Mutex<Duration>>,
 }
 
 impl StatsDb {
@@ -101,6 +108,7 @@ impl StatsDb {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA wal_autocheckpoint = 1000;
              CREATE TABLE IF NOT EXISTS hourly_stats (
                  bucket_hour INTEGER PRIMARY KEY,
                  total_requests INTEGER NOT NULL DEFAULT 0,
@@ -141,6 +149,9 @@ impl StatsDb {
             conn: Arc::new(Mutex::new(conn)),
             pending: Arc::new(Mutex::new(Vec::with_capacity(STATS_BATCH_SIZE))),
             flush_lock: Arc::new(Mutex::new(())),
+            flush_count: Arc::new(Mutex::new(0)),
+            next_retry_at: Arc::new(Mutex::new(None)),
+            retry_delay: Arc::new(Mutex::new(Duration::from_secs(1))),
         })
     }
 
@@ -165,6 +176,10 @@ impl StatsDb {
             bytes_saved,
         };
         let should_flush = if let Ok(mut pending) = self.pending.lock() {
+            if pending.len() >= MAX_PENDING_STATS {
+                pending.remove(0);
+                tracing::warn!("Stats pending queue reached its limit; dropping oldest entry");
+            }
             pending.push(item);
             pending.len() >= STATS_BATCH_SIZE
         } else {
@@ -176,6 +191,9 @@ impl StatsDb {
     }
 
     pub fn flush_pending(&self) {
+        if let Ok(next) = self.next_retry_at.lock() {
+            if next.is_some_and(|at| at > std::time::Instant::now()) { return; }
+        }
         let Ok(_flush_guard) = self.flush_lock.lock() else {
             return;
         };
@@ -217,9 +235,36 @@ impl StatsDb {
         if failed {
             let _ = tx.rollback();
             self.requeue(batch);
+            self.schedule_retry();
         } else if let Err(err) = tx.commit() {
             tracing::warn!("Stats batch commit failed: {err}");
             self.requeue(batch);
+            self.schedule_retry();
+        } else if let Ok(mut count) = self.flush_count.lock() {
+            if let Ok(mut next) = self.next_retry_at.lock() { *next = None; }
+            if let Ok(mut delay) = self.retry_delay.lock() { *delay = Duration::from_secs(1); }
+            *count += 1;
+            if *count % RETENTION_BATCH_INTERVAL == 0 {
+                self.prune_old_rows();
+            }
+        }
+    }
+
+    fn schedule_retry(&self) {
+        let mut delay = self.retry_delay.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = self.next_retry_at.lock().unwrap_or_else(|e| e.into_inner());
+        *next = Some(std::time::Instant::now() + *delay);
+        *delay = (*delay * 2).min(Duration::from_secs(30));
+    }
+
+    fn prune_old_rows(&self) {
+        let cutoff = Utc::now().timestamp() / 3600 - RETENTION_HOURS;
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("DELETE FROM hourly_stats WHERE bucket_hour < ?1", params![cutoff]);
+            let _ = conn.execute("DELETE FROM company_stats WHERE bucket_hour < ?1", params![cutoff]);
+            let _ = conn.execute("DELETE FROM app_stats WHERE bucket_hour < ?1", params![cutoff]);
+            let _ = conn.execute("DELETE FROM domain_stats WHERE bucket_hour < ?1", params![cutoff]);
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         }
     }
 
@@ -366,6 +411,9 @@ impl StatsDb {
                  DELETE FROM app_stats;
                  DELETE FROM domain_stats;",
             );
+        }
+        if let Ok(mut count) = self.flush_count.lock() {
+            *count = 0;
         }
     }
 }
