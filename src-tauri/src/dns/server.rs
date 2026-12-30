@@ -215,14 +215,17 @@ impl DnsService {
                                 let svc = svc_tcp.clone();
                                 tokio::spawn(async move {
                                     let mut len_buf = [0u8; 2];
-                                    if stream.read_exact(&mut len_buf).await.is_ok() {
+                                    if tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len_buf)).await.is_ok() {
                                         let len = u16::from_be_bytes(len_buf) as usize;
+                                        if !(12..=4096).contains(&len) {
+                                            return;
+                                        }
                                         let mut q = vec![0u8; len];
-                                        if stream.read_exact(&mut q).await.is_ok() {
+                                        if tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut q)).await.is_ok() {
                                             if let Some(resp) = svc.handle_wire_query(&q, "DNS-TCP").await {
                                                 let rlen = (resp.len() as u16).to_be_bytes();
-                                                let _ = stream.write_all(&rlen).await;
-                                                let _ = stream.write_all(&resp).await;
+                                                let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&rlen)).await;
+                                                let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&resp)).await;
                                             }
                                         }
                                     }

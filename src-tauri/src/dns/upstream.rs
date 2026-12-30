@@ -11,6 +11,9 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
+const MAX_DNS_WIRE_BYTES: usize = u16::MAX as usize;
+const DNS_IO_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub async fn forward_query(
     server: &DnsServerPreset,
     query_wire: &[u8],
@@ -45,7 +48,10 @@ async fn forward_doh(
                 {
                     if resp.status().is_success() {
                         if let Ok(bytes) = resp.bytes().await {
-                            return Ok(bytes.to_vec());
+                            if (12..=MAX_DNS_WIRE_BYTES).contains(&bytes.len()) {
+                                return Ok(bytes.to_vec());
+                            }
+                            return Err("DoH proxy response has an invalid DNS wire size".to_string());
                         }
                     }
                 }
@@ -75,10 +81,14 @@ async fn forward_doh(
     if !resp.status().is_success() {
         return Err(format!("DoH HTTP {}", resp.status()));
     }
-    resp.bytes()
+    let bytes = resp
+        .bytes()
         .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("DoH read error: {e}"))
+        .map_err(|e| format!("DoH read error: {e}"))?;
+    if bytes.len() < 12 || bytes.len() > MAX_DNS_WIRE_BYTES {
+        return Err("DoH response has an invalid DNS wire size".to_string());
+    }
+    Ok(bytes.to_vec())
 }
 
 async fn forward_dot(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<u8>, String> {
@@ -132,18 +142,30 @@ async fn forward_dot(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<
         .map_err(|e| format!("DoT TLS error: {e}"))?;
 
     let len = (query_wire.len() as u16).to_be_bytes();
-    tls.write_all(&len).await.map_err(|e| e.to_string())?;
-    tls.write_all(query_wire).await.map_err(|e| e.to_string())?;
-    tls.flush().await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(DNS_IO_TIMEOUT, tls.write_all(&len))
+        .await
+        .map_err(|_| "DoT write length timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+    tokio::time::timeout(DNS_IO_TIMEOUT, tls.write_all(query_wire))
+        .await
+        .map_err(|_| "DoT write body timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+    tokio::time::timeout(DNS_IO_TIMEOUT, tls.flush())
+        .await
+        .map_err(|_| "DoT flush timeout".to_string())?
+        .map_err(|e| e.to_string())?;
 
     let mut resp_len_buf = [0u8; 2];
-    tokio::time::timeout(Duration::from_secs(4), tls.read_exact(&mut resp_len_buf))
+    tokio::time::timeout(DNS_IO_TIMEOUT, tls.read_exact(&mut resp_len_buf))
         .await
         .map_err(|_| "DoT read length timeout".to_string())?
         .map_err(|e| format!("DoT read length err: {e}"))?;
     let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
+    if resp_len < 12 {
+        return Err("DoT response is shorter than a DNS header".to_string());
+    }
     let mut buf = vec![0u8; resp_len];
-    tokio::time::timeout(Duration::from_secs(4), tls.read_exact(&mut buf))
+    tokio::time::timeout(DNS_IO_TIMEOUT, tls.read_exact(&mut buf))
         .await
         .map_err(|_| "DoT read body timeout".to_string())?
         .map_err(|e| format!("DoT read body err: {e}"))?;
@@ -151,6 +173,9 @@ async fn forward_dot(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<
 }
 
 async fn forward_udp(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<u8>, String> {
+    if query_wire.len() < 2 {
+        return Err("DNS query is missing a transaction ID".to_string());
+    }
     let endpoint = server.endpoint.trim().trim_start_matches("udp://");
     let addr: SocketAddr = if endpoint.contains(':') {
         endpoint.parse().map_err(|e| format!("Invalid UDP DNS addr: {e}"))?
@@ -168,11 +193,17 @@ async fn forward_udp(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<
     let sock = UdpSocket::bind(bind_addr).await.map_err(|e| e.to_string())?;
     sock.send_to(query_wire, addr).await.map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 4096];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(4), sock.recv_from(&mut buf))
+    let (n, source) = tokio::time::timeout(DNS_IO_TIMEOUT, sock.recv_from(&mut buf))
         .await
         .map_err(|_| "UDP DNS timeout".to_string())?
         .map_err(|e| e.to_string())?;
     buf.truncate(n);
+    if source != addr {
+        return Err("UDP DNS response came from an unexpected source".to_string());
+    }
+    if buf.len() < 12 || buf[0..2] != query_wire[0..2] {
+        return Err("UDP DNS response has an invalid transaction ID".to_string());
+    }
     Ok(buf)
 }
 
