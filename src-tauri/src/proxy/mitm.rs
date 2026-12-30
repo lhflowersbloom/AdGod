@@ -12,7 +12,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -169,14 +169,15 @@ impl ProxyServer {
 
     async fn handle_client(&self, stream: TcpStream, peer_addr: SocketAddr, proxy_port: u16) {
         let mut first = [0u8; 1];
-        if let Ok(Ok(1)) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), stream.peek(&mut first)).await
-        {
-            if first[0] == 0x05 {
-                self.handle_socks5_client(stream, peer_addr, proxy_port)
-                    .await;
+        match tokio::time::timeout(std::time::Duration::from_secs(5), stream.peek(&mut first)).await {
+            Ok(Ok(1)) if first[0] == 0x05 => {
+                self.handle_socks5_client(stream, peer_addr, proxy_port).await;
                 return;
             }
+            Ok(Ok(1)) => {}
+            // HTTP and SOCKS5 are client-first. A silent or closed socket must
+            // not continue into HTTP parsing or consume a process-table lookup.
+            _ => return,
         }
 
         let proc_info = self
@@ -207,6 +208,8 @@ impl ProxyServer {
         });
 
         let _ = http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(30))
             .preserve_header_case(true)
             .title_case_headers(true)
             .serve_connection(io, service)
@@ -221,74 +224,93 @@ impl ProxyServer {
         proxy_port: u16,
     ) {
         let start = Instant::now();
+        let Some((target_host, target_port)) =
+            Self::socks_target(&mut stream, Duration::from_secs(10)).await
+        else {
+            return;
+        };
         let proc_info = self
             .proc_lookup
             .lookup(peer_addr, stream.local_addr().ok())
             .await;
 
+        self.forward_socks(stream, proc_info, target_host, target_port, proxy_port, start)
+            .await;
+    }
+
+    async fn socks_target(
+        stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+        budget: Duration,
+    ) -> Option<(String, u16)> {
+        tokio::time::timeout(budget, Self::read_socks_target(stream)).await.ok()?
+    }
+
+    async fn read_socks_target(
+        stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    ) -> Option<(String, u16)> {
         // RFC 1928 Greeting
         let mut hdr = [0u8; 2];
-        if stream.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
-            return;
+        stream.read_exact(&mut hdr).await.ok()?;
+        if hdr[0] != 0x05 {
+            return None;
         }
         let mut methods = vec![0u8; hdr[1] as usize];
-        if stream.read_exact(&mut methods).await.is_err() {
-            return;
+        stream.read_exact(&mut methods).await.ok()?;
+        if !methods.contains(&0) {
+            let _ = stream.write_all(&[5, 255]).await;
+            return None;
         }
-        // Respond NO_AUTH (0x00)
-        if stream.write_all(&[0x05, 0x00]).await.is_err() {
-            return;
-        }
+        stream.write_all(&[5, 0]).await.ok()?;
 
         // Request header: VER, CMD, RSV, ATYP
         let mut req_hdr = [0u8; 4];
-        if stream.read_exact(&mut req_hdr).await.is_err()
-            || req_hdr[0] != 0x05
-            || req_hdr[1] != 0x01
-        {
+        stream.read_exact(&mut req_hdr).await.ok()?;
+        if req_hdr[..3] != [5, 1, 0] {
             let _ = stream
                 .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
-            return;
+            return None;
         }
         let target_host = match req_hdr[3] {
             0x01 => {
                 let mut ip = [0u8; 4];
-                if stream.read_exact(&mut ip).await.is_err() {
-                    return;
-                }
+                stream.read_exact(&mut ip).await.ok()?;
                 Ipv4Addr::from(ip).to_string()
             }
             0x03 => {
                 let mut len = [0u8; 1];
-                if stream.read_exact(&mut len).await.is_err() {
-                    return;
-                }
+                stream.read_exact(&mut len).await.ok()?;
+                if len[0] == 0 { return None; }
                 let mut dom = vec![0u8; len[0] as usize];
-                if stream.read_exact(&mut dom).await.is_err() {
-                    return;
-                }
+                stream.read_exact(&mut dom).await.ok()?;
                 String::from_utf8_lossy(&dom).to_string()
             }
             0x04 => {
                 let mut ip = [0u8; 16];
-                if stream.read_exact(&mut ip).await.is_err() {
-                    return;
-                }
+                stream.read_exact(&mut ip).await.ok()?;
                 Ipv6Addr::from(ip).to_string()
             }
             _ => {
                 let _ = stream
                     .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await;
-                return;
+                return None;
             }
         };
         let mut port_buf = [0u8; 2];
-        if stream.read_exact(&mut port_buf).await.is_err() {
-            return;
-        }
-        let target_port = u16::from_be_bytes(port_buf);
+        stream.read_exact(&mut port_buf).await.ok()?;
+        Some((target_host, u16::from_be_bytes(port_buf)))
+    }
+
+    async fn forward_socks(
+        &self,
+        mut stream: TcpStream,
+        proc_info: crate::proxy::process_lookup::ProcessInfo,
+        target_host: String,
+        target_port: u16,
+        proxy_port: u16,
+        start: Instant,
+    ) {
 
         // Self-loop guard
         if (target_host == "127.0.0.1" || target_host.eq_ignore_ascii_case("localhost"))
@@ -591,11 +613,12 @@ impl ProxyServer {
             };
             let client_io = TokioIo::new(upgraded);
 
-            let start_handshake = match LazyConfigAcceptor::new(
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let start_handshake = match tokio::time::timeout_at(deadline, LazyConfigAcceptor::new(
                 rustls::server::Acceptor::default(),
                 client_io,
-            )
-            .await
+            ))
+            .await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
             {
                 Ok(s) => s,
                 Err(e) => {
@@ -638,7 +661,8 @@ impl ProxyServer {
                     return;
                 }
             };
-            let tls_stream = match start_handshake.into_stream(server_cfg).await {
+            let tls_stream = match tokio::time::timeout_at(deadline, start_handshake.into_stream(server_cfg))
+                .await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
                 Ok(s) => s,
                 Err(e) => {
                     // Learn a host exception only when rustls reports an explicit
@@ -704,6 +728,8 @@ impl ProxyServer {
             });
 
             let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(30))
                 .preserve_header_case(true)
                 .title_case_headers(true)
                 .serve_connection(inner_io, inner_service)
@@ -774,6 +800,26 @@ mod tests {
         }
     }
     use super::*;
+
+    #[tokio::test]
+    async fn socks_negotiation_bounds_partial_frames_and_rejects_unsupported_methods() {
+        for partial in [&[5u8][..], &[5, 1, 0, 5, 1, 0, 3, 4, b'a']] {
+            let (mut client, mut server) = tokio::io::duplex(64);
+            client.write_all(partial).await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                ProxyServer::socks_target(&mut server, Duration::from_millis(25)),
+            ).await.expect("negotiation did not time out");
+            assert!(result.is_none());
+        }
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(&[5, 1, 2]).await.unwrap();
+        assert!(ProxyServer::socks_target(&mut server, Duration::from_secs(1)).await.is_none());
+        drop(server);
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 255]);
+    }
     use crate::config::models::AppSettings;
     use crate::dns::server::DnsService;
     use crate::engine::adblock_engine::AdblockManager;
