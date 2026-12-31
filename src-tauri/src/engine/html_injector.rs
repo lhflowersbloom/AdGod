@@ -55,6 +55,11 @@ pub fn build_dom_shield_script(domain_selectors: &[String]) -> String {
   var IS_HUANG1111 = HOST === 'pan.huang1111.cn' || HOST.endsWith('.pan.huang1111.cn');
   var applying = false;
   var pending = false;
+  var THROTTLE_MS = 150;
+  var lastRun = 0;
+  var throttleTimer = null;
+  var needsFullScan = true;
+  var pendingRoots = [];
 
   function isExtOwned(el) {{
     return !el || el.id === 'adgod-picker-host' || el.id === 'adgod-ext-toast-host';
@@ -87,10 +92,11 @@ pub fn build_dom_shield_script(domain_selectors: &[String]) -> String {
     }}
   }}
 
-  function run() {{
+  function run(roots) {{
     if (applying || !document.documentElement) return;
     applying = true;
     try {{
+      var scopeRoots = (roots && roots.length > 0) ? roots : [document];
       if (IS_HUANG1111) {{
       var metas = document.querySelectorAll('meta#cloudreve-vignette-original, script[data-cloudreve-ad-script]');
       for (var i = 0; i < metas.length; i++) metas[i].remove();
@@ -120,26 +126,72 @@ pub fn build_dom_shield_script(domain_selectors: &[String]) -> String {
       }}
 
       }}
-      for (var n = 0; n < SELECTORS.length; n++) {{
-        try {{
-          var matched = document.querySelectorAll(SELECTORS[n]);
-          for (var p = 0; p < matched.length; p++) hideEl(matched[p]);
-        }} catch (e) {{}}
+      for (var r = 0; r < scopeRoots.length; r++) {{
+        var root = scopeRoots[r];
+        if (!root || !root.querySelectorAll) continue;
+        for (var n = 0; n < SELECTORS.length; n++) {{
+          var sel = SELECTORS[n];
+          try {{
+            if (root !== document && root.matches && root.matches(sel)) hideEl(root);
+            var matched = root.querySelectorAll(sel);
+            for (var p = 0; p < matched.length; p++) hideEl(matched[p]);
+          }} catch (e) {{}}
+        }}
       }}
     }} finally {{
       applying = false;
+      lastRun = Date.now();
     }}
+  }}
+
+  function flush() {{
+    pending = false;
+    var roots = needsFullScan ? null : pendingRoots;
+    needsFullScan = false;
+    pendingRoots = [];
+    run(roots);
   }}
 
   function schedule() {{
     if (pending) return;
     pending = true;
-    (window.requestAnimationFrame || setTimeout)(function() {{ pending = false; run(); }});
+    var elapsed = Date.now() - lastRun;
+    var wait = elapsed >= THROTTLE_MS ? 0 : (THROTTLE_MS - elapsed);
+    if (wait === 0) {{
+      (window.requestAnimationFrame || setTimeout)(flush);
+    }} else {{
+      if (throttleTimer !== null) clearTimeout(throttleTimer);
+      throttleTimer = setTimeout(function() {{
+        throttleTimer = null;
+        (window.requestAnimationFrame || setTimeout)(flush);
+      }}, wait);
+    }}
   }}
 
-  run();
+  run(null);
   try {{
-    var mo = new MutationObserver(function() {{ if (!applying) schedule(); }});
+    var mo = new MutationObserver(function(mutations) {{
+      if (applying) return;
+      for (var i = 0; i < mutations.length; i++) {{
+        var mut = mutations[i];
+        if (mut.type !== 'childList' || !mut.addedNodes || mut.addedNodes.length === 0) {{
+          needsFullScan = true;
+          break;
+        }}
+        for (var j = 0; j < mut.addedNodes.length; j++) {{
+          var node = mut.addedNodes[j];
+          if (node && node.nodeType === 1) {{
+            if (pendingRoots.length >= 32) {{
+              needsFullScan = true;
+              break;
+            }}
+            pendingRoots.push(node);
+          }}
+        }}
+        if (needsFullScan) break;
+      }}
+      schedule();
+    }});
     mo.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] }});
   }} catch (e) {{}}
 }})();"#
@@ -169,6 +221,126 @@ pub fn inject_into_html(
     inject_into_decoded_html(headers, html, cosmetic_selectors, injected_css, extra_scripts)
 }
 
+fn allows_bare_unsafe_inline(tokens: &[&str]) -> bool {
+    let has_unsafe_inline = tokens
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("'unsafe-inline'"));
+    if !has_unsafe_inline {
+        return false;
+    }
+    let has_override = tokens.iter().any(|t| {
+        let lower = t.to_ascii_lowercase();
+        lower.starts_with("'nonce-")
+            || lower.starts_with("'sha256-")
+            || lower.starts_with("'sha384-")
+            || lower.starts_with("'sha512-")
+            || lower == "'strict-dynamic'"
+    });
+    !has_override
+}
+
+fn add_nonce_to_tokens(tokens: &mut Vec<String>, nonce_token: &str) {
+    let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    if allows_bare_unsafe_inline(&refs) {
+        return;
+    }
+    tokens.retain(|t| !t.eq_ignore_ascii_case("'none'"));
+    if !tokens.iter().any(|t| t.eq_ignore_ascii_case(nonce_token)) {
+        tokens.push(nonce_token.to_string());
+    }
+}
+
+fn rewrite_csp_header(csp: &str, nonce: &str, need_style: bool, need_script: bool) -> String {
+    let nonce_token = format!("'nonce-{nonce}'");
+    let mut directives: Vec<(String, Vec<String>)> = Vec::new();
+    for raw in csp.split(';') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let values: Vec<String> = parts.map(String::from).collect();
+        directives.push((name.to_string(), values));
+    }
+
+    let default_tokens: Option<Vec<String>> = directives
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("default-src"))
+        .map(|(_, v)| v.clone());
+
+    if need_style {
+        let mut found = false;
+        for (k, v) in &mut directives {
+            if k.eq_ignore_ascii_case("style-src") || k.eq_ignore_ascii_case("style-src-elem") {
+                add_nonce_to_tokens(v, &nonce_token);
+                found = true;
+            }
+        }
+        if !found {
+            if let Some(mut cloned) = default_tokens.clone() {
+                let refs: Vec<&str> = cloned.iter().map(String::as_str).collect();
+                if !allows_bare_unsafe_inline(&refs) {
+                    add_nonce_to_tokens(&mut cloned, &nonce_token);
+                    directives.push(("style-src".to_string(), cloned));
+                }
+            }
+        }
+    }
+
+    if need_script {
+        let mut found = false;
+        for (k, v) in &mut directives {
+            if k.eq_ignore_ascii_case("script-src") || k.eq_ignore_ascii_case("script-src-elem") {
+                add_nonce_to_tokens(v, &nonce_token);
+                found = true;
+            }
+        }
+        if !found {
+            if let Some(mut cloned) = default_tokens {
+                let refs: Vec<&str> = cloned.iter().map(String::as_str).collect();
+                if !allows_bare_unsafe_inline(&refs) {
+                    add_nonce_to_tokens(&mut cloned, &nonce_token);
+                    directives.push(("script-src".to_string(), cloned));
+                }
+            }
+        }
+    }
+
+    directives
+        .into_iter()
+        .map(|(k, v)| {
+            if v.is_empty() {
+                k
+            } else {
+                format!("{k} {}", v.join(" "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn rewrite_csp_headers(headers: &mut HeaderMap, nonce: &str, need_style: bool, need_script: bool) {
+    let report_only = hyper::header::HeaderName::from_static("content-security-policy-report-only");
+    for header_name in [CONTENT_SECURITY_POLICY, report_only] {
+        let existing: Vec<HeaderValue> = headers.get_all(&header_name).iter().cloned().collect();
+        if existing.is_empty() {
+            continue;
+        }
+        headers.remove(&header_name);
+        for val in existing {
+            if let Ok(raw) = val.to_str() {
+                let rewritten = rewrite_csp_header(raw, nonce, need_style, need_script);
+                if let Ok(next_val) = HeaderValue::from_str(&rewritten) {
+                    headers.append(&header_name, next_val);
+                }
+            }
+        }
+    }
+}
+
 pub fn inject_into_decoded_html(
     headers: &mut HeaderMap,
     html: String,
@@ -182,9 +354,10 @@ pub fn inject_into_decoded_html(
         return (html.into_bytes(), false);
     }
 
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
     let mut snippet = String::new();
     if has_cosmetic {
-        snippet.push_str("\n<style id=\"adgod-cosmetic\">");
+        snippet.push_str(&format!("\n<style id=\"adgod-cosmetic\" nonce=\"{nonce}\">"));
         for selector in cosmetic_selectors {
             if !selector.is_empty() && !selector.contains(['{', '}', '<']) && !selector.starts_with("+js(") {
                 snippet.push_str(selector);
@@ -202,7 +375,7 @@ pub fn inject_into_decoded_html(
         let safe_code = code.replace("</script", "<\\/script").replace("</SCRIPT", "<\\/SCRIPT");
         let safe_name = name.replace('"', "'");
         snippet.push_str(&format!(
-            "<script data-adgod=\"1\" data-script-name=\"{safe_name}\">\ntry {{\n{safe_code}\n}} catch (e) {{ console.warn('[AdGod]', e); }}\n</script>\n"
+            "<script data-adgod=\"1\" nonce=\"{nonce}\" data-script-name=\"{safe_name}\">\ntry {{\n{safe_code}\n}} catch (e) {{ console.warn('[AdGod]', e); }}\n</script>\n"
         ));
     }
 
@@ -225,8 +398,7 @@ pub fn inject_into_decoded_html(
 
     let bytes = updated.into_bytes();
     headers.remove(CONTENT_ENCODING);
-    headers.remove(CONTENT_SECURITY_POLICY);
-    headers.remove("content-security-policy-report-only");
+    rewrite_csp_headers(headers, &nonce, has_cosmetic, has_scripts);
     if let Ok(len_val) = HeaderValue::from_str(&bytes.len().to_string()) {
         headers.insert(CONTENT_LENGTH, len_val);
     }
@@ -257,7 +429,18 @@ mod tests {
         assert!(text.contains(".ad-banner { display: none"));
         assert!(text.contains(".adsbygoogle { display: none"));
         assert!(text.contains("window.__rg = 1;"));
-        assert!(h_plain.get(CONTENT_SECURITY_POLICY).is_none());
+        let csp = h_plain
+            .get(CONTENT_SECURITY_POLICY)
+            .expect("CSP should be preserved")
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"), "csp={csp}");
+        let nonce_start = text.find("nonce=\"").expect("injected nonce missing") + 7;
+        let nonce_end = text[nonce_start..].find('"').unwrap() + nonce_start;
+        let nonce_val = &text[nonce_start..nonce_end];
+        let nonce_token = format!("'nonce-{nonce_val}'");
+        assert!(csp.contains(&format!("style-src 'self' {nonce_token}")), "csp={csp}");
+        assert!(csp.contains(&format!("script-src 'self' {nonce_token}")), "csp={csp}");
 
         // Gzip
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
@@ -299,5 +482,30 @@ mod tests {
         assert!(js.contains("body > iframe"));
         assert!(js.contains("data-cloudreve-ad-script"));
         assert!(js.contains("MutationObserver"));
+        assert!(js.contains("THROTTLE_MS"));
+    }
+
+    #[test]
+    fn rewrites_csp_with_nonce_without_breaking_unsafe_inline_or_other_directives() {
+        let strict = "default-src 'self'; frame-ancestors 'none'; object-src 'none'";
+        let rewritten = rewrite_csp_header(strict, "abc123", true, true);
+        assert!(rewritten.contains("default-src 'self'"));
+        assert!(rewritten.contains("frame-ancestors 'none'"));
+        assert!(rewritten.contains("object-src 'none'"));
+        assert!(rewritten.contains("style-src 'self' 'nonce-abc123'"));
+        assert!(rewritten.contains("script-src 'self' 'nonce-abc123'"));
+
+        let mixed = "script-src 'self' 'unsafe-inline'; style-src 'self'";
+        let rewritten_mixed = rewrite_csp_header(mixed, "xyz789", true, true);
+        assert!(
+            rewritten_mixed.contains("script-src 'self' 'unsafe-inline';")
+                || rewritten_mixed.starts_with("script-src 'self' 'unsafe-inline'"),
+            "must not add nonce to bare unsafe-inline: {rewritten_mixed}"
+        );
+        assert!(
+            !rewritten_mixed.contains("script-src 'self' 'unsafe-inline' 'nonce-xyz789'"),
+            "nonce would disable bare unsafe-inline: {rewritten_mixed}"
+        );
+        assert!(rewritten_mixed.contains("style-src 'self' 'nonce-xyz789'"));
     }
 }

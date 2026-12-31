@@ -1013,6 +1013,57 @@ test("14. A connected desktop without the active proxy keeps browser filtering e
   assert.equal(h.sessionData.rg_desktop_state.managingNetwork, false);
 });
 
+test("15. GET_PAGE_COSMETICS serves pre-indexed rules and invalidates on subscription update", async () => {
+  const localData = {
+    rg_settings: {
+      protectionEnabled: true,
+      subscriptions: [
+        {
+          id: "sub-1",
+          name: "Test Sub",
+          url: "https://example.com/sub.txt",
+          enabled: true,
+          ruleCount: 3,
+          lastUpdated: "2027-01-01T00:00:00.000Z",
+          lastError: null,
+        },
+      ],
+      userRules: [],
+      allowlist: [],
+      desktop: { mode: "standalone", bridgePort: 18081, autoSyncRules: false },
+    },
+    rg_sub_texts: {
+      "sub-1": [
+        "example.com,~news.example.com##.sub-banner",
+        "example.com##+js(set-constant, __subFlag, true)",
+        "other.example##.other-only",
+      ].join("\n"),
+    },
+  };
+  const h = await createBackgroundTestHarness({ localData });
+
+  const hit = await h.sendMessage({ type: "GET_PAGE_COSMETICS", hostname: "www.example.com" });
+  assert.equal(hit.ok, true);
+  assert.deepEqual(hit.selectors, [".sub-banner"]);
+  assert.deepEqual(hit.scriptlets, [{ name: "set-constant", args: ["__subFlag", "true"] }]);
+
+  const excluded = await h.sendMessage({ type: "GET_PAGE_COSMETICS", hostname: "news.example.com" });
+  assert.deepEqual(excluded.selectors, []);
+
+  // Update subscription text & lastUpdated -> cache must invalidate
+  localData.rg_sub_texts["sub-1"] = "example.com##.refreshed-banner\n";
+  localData.rg_settings.subscriptions[0].lastUpdated = "2027-01-01T01:00:00.000Z";
+  const refreshed = await h.sendMessage({ type: "GET_PAGE_COSMETICS", hostname: "www.example.com" });
+  assert.deepEqual(refreshed.selectors, [".refreshed-banner"]);
+  assert.deepEqual(refreshed.scriptlets, []);
+
+  // Disabling all subscriptions returns empty immediately
+  localData.rg_settings.subscriptions[0].enabled = false;
+  const disabled = await h.sendMessage({ type: "GET_PAGE_COSMETICS", hostname: "www.example.com" });
+  assert.deepEqual(disabled.selectors, []);
+  assert.deepEqual(disabled.scriptlets, []);
+});
+
 async function runAll() {
   let passed = 0;
   for (const t of tests) {

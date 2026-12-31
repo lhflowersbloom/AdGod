@@ -1,6 +1,6 @@
 use crate::config::models::StealthSettings;
 use hyper::header::{HeaderMap, HeaderValue, COOKIE, DNT, REFERER, SET_COOKIE, USER_AGENT};
-use std::collections::HashSet;
+use std::borrow::Cow;
 use url::Url;
 
 const SEARCH_HOSTS: &[&str] = &[
@@ -15,10 +15,18 @@ const SEARCH_HOSTS: &[&str] = &[
 ];
 
 fn is_search_engine(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    SEARCH_HOSTS
-        .iter()
-        .any(|s| lower == *s || lower.ends_with(&format!(".{s}")))
+    let lower: Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    };
+    let lower = lower.as_ref();
+    SEARCH_HOSTS.iter().any(|s| {
+        lower == *s
+            || lower
+                .strip_suffix(s)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
 fn registrable_root(host: &str) -> String {
@@ -50,21 +58,25 @@ pub fn apply_request_stealth(
         return actions;
     }
 
-    // 1. Strip tracking URL query parameters
+    // 1. Strip tracking URL query parameters (zero-allocation pre-scan)
     if cfg.strip_tracking_params && !cfg.tracking_params.is_empty() {
         if let Ok(mut parsed) = Url::parse(full_url) {
-            if parsed.query().is_some() {
-                let deny: HashSet<String> = cfg
-                    .tracking_params
-                    .iter()
-                    .map(|p| p.trim().to_ascii_lowercase())
-                    .filter(|p| !p.is_empty())
-                    .collect();
+            let has_match = parsed.query().is_some()
+                && parsed.query_pairs().any(|(k, _)| {
+                    cfg.tracking_params.iter().any(|p| {
+                        let pt = p.trim();
+                        !pt.is_empty() && pt.eq_ignore_ascii_case(&k)
+                    })
+                });
+            if has_match {
                 let mut kept: Vec<(String, String)> = Vec::new();
                 let mut stripped: Vec<String> = Vec::new();
                 for (k, v) in parsed.query_pairs() {
-                    let kl = k.to_ascii_lowercase();
-                    if deny.contains(&kl) {
+                    let is_denied = cfg.tracking_params.iter().any(|p| {
+                        let pt = p.trim();
+                        !pt.is_empty() && pt.eq_ignore_ascii_case(&k)
+                    });
+                    if is_denied {
                         stripped.push(k.into_owned());
                     } else {
                         kept.push((k.into_owned(), v.into_owned()));

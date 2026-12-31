@@ -13,7 +13,7 @@ use dashmap::{DashMap, DashSet};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -136,7 +136,7 @@ fn main() {
         return;
     }
 
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    adgod_lib::install_crypto_provider();
 
     let runs = std::env::var("ADGOD_COLD_START_RUNS")
         .ok()
@@ -247,7 +247,7 @@ fn main() {
         let upstream_proxied = Arc::new(arc_swap::ArcSwap::from_pointee(
             ProxyContext::build_proxied_client(&settings),
         ));
-        let settings_arc = Arc::new(RwLock::new(settings.clone()));
+        let settings_arc = Arc::new(arc_swap::ArcSwap::from_pointee(settings.clone()));
         let proxy_ctx = ProxyContext {
             data_dir: tmp.clone(),
             settings: settings_arc,

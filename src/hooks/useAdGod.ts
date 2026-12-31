@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -31,6 +31,8 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const [dashboard, setDashboard] = useState<DashboardSnapshot | null>(null);
   const [logs, setLogs] = useState<FilterLogEvent[]>([]);
   const [logsPaused, setLogsPaused] = useState(false);
+  const logsPausedRef = useRef(false);
+  const onNavigateRef = useRef(onNavigate);
   const [apps, setApps] = useState<ManagedApp[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [protectionTransition, setProtectionTransition] = useState<
@@ -82,51 +84,67 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   }, [refreshDashboard, refreshLogs, refreshApps]);
 
   useEffect(() => {
-    const unlisteners: Array<() => void> = [];
+    logsPausedRef.current = logsPaused;
+  }, [logsPaused]);
 
-    listen<FilterLogEvent[]>("filtering-log-batch", (event) => {
-      if (logsPaused) return;
+  useEffect(() => {
+    onNavigateRef.current = onNavigate;
+  }, [onNavigate]);
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const register = <T,>(eventName: string, handler: (event: { payload: T }) => void) => {
+      listen<T>(eventName, handler).then((unlisten) => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      });
+    };
+
+    register<FilterLogEvent[]>("filtering-log-batch", (event) => {
+      if (logsPausedRef.current) return;
       const incoming = event.payload;
       if (!incoming || incoming.length === 0) return;
       setLogs((prev) => {
-        const merged = [...incoming.reverse(), ...prev];
+        const merged = [...[...incoming].reverse(), ...prev];
         return merged.length > 2000 ? merged.slice(0, 2000) : merged;
       });
-    }).then((u) => unlisteners.push(u));
+    });
 
-    listen<StatisticsBundle>("stats-tick", (event) => {
+    register<StatisticsBundle>("stats-tick", (event) => {
       setDashboard((prev) => (prev ? { ...prev, stats24h: event.payload } : prev));
-    }).then((u) => unlisteners.push(u));
+    });
 
-    listen<boolean>("protection-changed", () => {
+    register<boolean>("protection-changed", () => {
       refreshDashboard();
-    }).then((u) => unlisteners.push(u));
+    });
 
-    listen<boolean>("filters-updated", () => {
+    register<boolean>("filters-updated", () => {
       refreshDashboard();
       pushToast("Filters updated", "ok");
-    }).then((u) => unlisteners.push(u));
+    });
 
-    listen<boolean>("engine-ready", () => {
+    register<boolean>("engine-ready", () => {
       refreshDashboard();
-    }).then((u) => unlisteners.push(u));
+    });
 
-    listen<boolean>("settings-synced", () => {
+    register<boolean>("settings-synced", () => {
       refreshDashboard();
-    }).then((u) => unlisteners.push(u));
+    });
 
-    listen<boolean>("extension-clients-changed", () => {
+    register<boolean>("extension-clients-changed", () => {
       refreshDashboard();
-    }).then((u) => unlisteners.push(u));
+    });
 
-    listen<string>("navigate", (event) => {
-      if (onNavigate) onNavigate(event.payload as PageId);
-    }).then((u) => unlisteners.push(u));
+    register<string>("navigate", (event) => {
+      onNavigateRef.current?.(event.payload as PageId);
+    });
 
     return () => {
+      disposed = true;
       unlisteners.forEach((u) => u());
     };
-  }, [logsPaused, onNavigate, pushToast, refreshDashboard]);
+  }, [pushToast, refreshDashboard]);
 
   const toggleProtection = useCallback(
     async (enabled: boolean) => {

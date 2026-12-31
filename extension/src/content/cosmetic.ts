@@ -1,6 +1,7 @@
 import { cosmeticMatchesHost, parseCosmeticRule } from "../shared/adblockParser";
 import { resolveHostScriptlets } from "../shared/scriptlets";
 import { getSettings, isDomainAllowlisted } from "../shared/storage";
+import type { PageCosmeticsResponse } from "../shared/types";
 
 interface StarterCosmetic {
   globalSelectors: string[];
@@ -12,8 +13,13 @@ const TOAST_HOST_ID = "adgod-ext-toast-host";
 const PICKER_HOST_ID = "adgod-picker-host";
 const WEBRTC_GUARD_ID = "adgod-ext-webrtc-guard";
 
+let cachedStarterCosmetic: StarterCosmetic | null = null;
+
 let shieldObserver: MutationObserver | null = null;
 let shieldFrame: number | null = null;
+let shieldTimer: ReturnType<typeof setTimeout> | null = null;
+let shieldLastRun = 0;
+const SHIELD_THROTTLE_MS = 150;
 let revision = 0;
 const hidden = new Map<HTMLElement | SVGElement, { value: string; priority: string }>();
 let shieldApplying = false;
@@ -107,11 +113,19 @@ function enforceDomShield(): void {
 }
 
 function scheduleShieldEnforce(): void {
-  if (shieldFrame !== null) return;
-  shieldFrame = requestAnimationFrame(() => {
-    shieldFrame = null;
-    enforceDomShield();
-  });
+  if (shieldFrame !== null || shieldTimer !== null) return;
+  const elapsed = Date.now() - shieldLastRun;
+  const wait = elapsed >= SHIELD_THROTTLE_MS ? 0 : SHIELD_THROTTLE_MS - elapsed;
+  const queueFrame = () => {
+    shieldTimer = null;
+    shieldFrame = requestAnimationFrame(() => {
+      shieldFrame = null;
+      shieldLastRun = Date.now();
+      enforceDomShield();
+    });
+  };
+  if (wait === 0) queueFrame();
+  else shieldTimer = setTimeout(queueFrame, wait);
 }
 
 function ensureShieldObserver(): void {
@@ -135,6 +149,8 @@ function disconnectShieldObserver(): void {
     shieldObserver = null;
   }
   activeEnforcedSelectors = [];
+  if (shieldTimer !== null) clearTimeout(shieldTimer);
+  shieldTimer = null;
   if (shieldFrame !== null) cancelAnimationFrame(shieldFrame);
   shieldFrame = null;
   for (const el of hidden.keys()) restoreElement(el);
@@ -159,11 +175,17 @@ async function applyCosmeticStyles(): Promise<void> {
     const enforced = new Set<string>();
     const exceptions = new Set<string>();
 
-    // Load bundled cosmetic starter selectors
+    // Load bundled cosmetic starter selectors (cached after first read)
     try {
-      const resp = await fetch(chrome.runtime.getURL("rules/cosmetic_starter.json"));
-      if (resp.ok) {
-        const starter = (await resp.json()) as StarterCosmetic;
+      let starter = cachedStarterCosmetic;
+      if (!starter) {
+        const resp = await fetch(chrome.runtime.getURL("rules/cosmetic_starter.json"));
+        if (resp.ok) {
+          starter = (await resp.json()) as StarterCosmetic;
+          cachedStarterCosmetic = starter;
+        }
+      }
+      if (starter) {
         for (const s of starter.globalSelectors ?? []) selectors.add(s);
         for (const [dom, list] of Object.entries(starter.domainSelectors ?? {})) {
           if (hostMatches(hostname, dom)) {
@@ -187,31 +209,47 @@ async function applyCosmeticStyles(): Promise<void> {
         if (inline) enforced.add(parsed.selector);
       }
     }
-    const scriptletLines: string[] = [];
-    const subscriptions = settings.subscriptions.filter((s) => s.enabled);
-    if (subscriptions.length) {
-      const stored = await chrome.storage.local.get("rg_sub_texts");
-      const texts = stored.rg_sub_texts as Record<string, unknown> | undefined;
-      for (const sub of subscriptions) {
-        const text = texts?.[sub.id];
-        if (typeof text !== "string") continue;
-        for (const line of text.split(/\r?\n/)) {
-          if (line.includes("##+js(") || line.includes("#@#+js(")) scriptletLines.push(line);
-          else if (line.includes("##") || line.includes("#@#")) addRule(line, false);
+    const userScriptletLines: string[] = [];
+    const subScriptlets: { name: string; args: string[] }[] = [];
+    const subScriptletExceptions: string[] = [];
+    const hasEnabledSubs = settings.subscriptions.some((s) => s.enabled);
+    if (hasEnabledSubs) {
+      try {
+        const resp = (await chrome.runtime.sendMessage({
+          type: "GET_PAGE_COSMETICS",
+          hostname,
+        })) as ({ ok?: boolean } & Partial<PageCosmeticsResponse>) | undefined;
+        if (resp?.ok) {
+          for (const sel of resp.selectors ?? []) selectors.add(sel);
+          for (const exc of resp.exceptions ?? []) exceptions.add(exc);
+          for (const call of resp.scriptlets ?? []) subScriptlets.push(call);
+          for (const excRule of resp.scriptletExceptionRules ?? []) {
+            subScriptletExceptions.push(excRule);
+          }
         }
+      } catch {
+        // ignore background unavailable during teardown
       }
     }
     for (const entry of settings.userRules) {
       if (!entry.enabled) continue;
       if (entry.rule.includes("##+js(") || entry.rule.includes("#@#+js(")) {
-        scriptletLines.push(entry.rule);
+        userScriptletLines.push(entry.rule);
       } else {
         addRule(entry.rule, true);
       }
     }
     if (current !== revision) return;
 
-    const scriptlets = resolveHostScriptlets(scriptletLines, hostname);
+    const mergedScriptletRules = [
+      ...subScriptletExceptions,
+      ...subScriptlets.map((c) => `${hostname}##+js(${[c.name, ...c.args].join(", ")})`),
+      ...userScriptletLines,
+    ];
+    const scriptlets =
+      mergedScriptletRules.length > 0
+        ? resolveHostScriptlets(mergedScriptletRules, hostname)
+        : [];
     if (scriptlets.length > 0) {
       chrome.runtime
         .sendMessage({ type: "INJECT_SCRIPTLETS", calls: scriptlets })

@@ -1,5 +1,10 @@
 import { compileFilterText, parseCosmeticRule } from "../shared/adblockParser";
 import { lookupCompany } from "../shared/companyDb";
+import {
+  buildCosmeticIndexFromTexts,
+  lookupHostInCosmeticIndex,
+  type CompiledSubCosmeticIndex,
+} from "../shared/cosmeticIndex";
 import { executeScriptletsInMainWorld, normalizeScriptletName } from "../shared/scriptlets";
 import {
   clearLogs,
@@ -83,6 +88,9 @@ function normalizeAllowlistDomain(raw: string): string {
 const HAS_ACTION_COUNT_BADGE =
   typeof chrome.declarativeNetRequest.setExtensionActionOptions === "function";
 
+let subTextsVersion = 0;
+let cachedSubCosmeticIndex: { key: string; index: CompiledSubCosmeticIndex } | null = null;
+
 async function getStoredSubTexts(): Promise<Record<string, string>> {
   const res = await chrome.storage.local.get(SUB_TEXT_KEY);
   return (res[SUB_TEXT_KEY] as Record<string, string> | undefined) ?? {};
@@ -90,6 +98,28 @@ async function getStoredSubTexts(): Promise<Record<string, string>> {
 
 async function saveStoredSubTexts(map: Record<string, string>): Promise<void> {
   await chrome.storage.local.set({ [SUB_TEXT_KEY]: map });
+  subTextsVersion++;
+  cachedSubCosmeticIndex = null;
+}
+
+async function getSubCosmeticIndex(
+  settings: ExtensionSettings
+): Promise<CompiledSubCosmeticIndex | null> {
+  const enabledSubs = settings.subscriptions.filter((s) => s.enabled);
+  if (enabledSubs.length === 0) return null;
+  const cacheKey = `${subTextsVersion}|${enabledSubs.map((s) => `${s.id}:${s.lastUpdated ?? ""}`).join(",")}`;
+  if (cachedSubCosmeticIndex?.key === cacheKey) {
+    return cachedSubCosmeticIndex.index;
+  }
+  const subTexts = await getStoredSubTexts();
+  const texts: string[] = [];
+  for (const sub of enabledSubs) {
+    const text = subTexts[sub.id];
+    if (typeof text === "string" && text) texts.push(text);
+  }
+  const index = buildCosmeticIndexFromTexts(texts);
+  cachedSubCosmeticIndex = { key: cacheKey, index };
+  return index;
 }
 
 function makeIconPaths(active: boolean): Record<string, string> {
@@ -1220,6 +1250,23 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
           sendResponse({ ok: true });
           break;
         }
+        case "GET_PAGE_COSMETICS": {
+          const settings = await getSettings();
+          const index = await getSubCosmeticIndex(settings);
+          if (!index) {
+            sendResponse({
+              ok: true,
+              selectors: [],
+              exceptions: [],
+              scriptlets: [],
+              scriptletExceptionRules: [],
+            });
+            break;
+          }
+          const result = lookupHostInCosmeticIndex(index, message.hostname);
+          sendResponse({ ok: true, ...result });
+          break;
+        }
         case "INJECT_SCRIPTLETS": {
           const tabId = sender.tab?.id;
           if (tabId !== undefined && Array.isArray(message.calls)) {
@@ -1242,6 +1289,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
                       ? { tabId, frameIds: [sender.frameId] }
                       : { tabId },
                   world: "MAIN",
+                  injectImmediately: true,
                   func: executeScriptletsInMainWorld,
                   args: [validated],
                 });

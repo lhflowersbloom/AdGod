@@ -9,6 +9,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub const STARTER_THREATS: &str = include_str!("../../assets/starter_threats.txt");
+const MAX_PENDING_TOKENS: usize = 256;
+const MAX_TEMP_BYPASSES: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,7 +114,21 @@ impl BrowsingSecurityEngine {
 
     pub fn create_bypass_token(&self, domain: &str) -> String {
         let token = Uuid::new_v4().to_string();
-        let exp = Utc::now().timestamp_millis() + 5 * 60 * 1000; // token valid 5 min
+        let now = Utc::now().timestamp_millis();
+        let exp = now + 5 * 60 * 1000; // token valid 5 min
+        if self.pending_tokens.len() >= MAX_PENDING_TOKENS {
+            self.pending_tokens.retain(|_, (_, e)| *e > now);
+            if self.pending_tokens.len() >= MAX_PENDING_TOKENS {
+                let oldest = self
+                    .pending_tokens
+                    .iter()
+                    .min_by_key(|entry| entry.value().1)
+                    .map(|entry| entry.key().clone());
+                if let Some(key) = oldest {
+                    self.pending_tokens.remove(&key);
+                }
+            }
+        }
         self.pending_tokens
             .insert(token.clone(), (domain.to_ascii_lowercase(), exp));
         token
@@ -125,6 +141,20 @@ impl BrowsingSecurityEngine {
             return None;
         }
         let allow_until = now + 15 * 60 * 1000; // allow domain for 15 min
+        if !self.temp_bypasses.contains_key(&domain) && self.temp_bypasses.len() >= MAX_TEMP_BYPASSES
+        {
+            self.temp_bypasses.retain(|_, e| *e > now);
+            if self.temp_bypasses.len() >= MAX_TEMP_BYPASSES {
+                let oldest = self
+                    .temp_bypasses
+                    .iter()
+                    .min_by_key(|entry| *entry.value())
+                    .map(|entry| entry.key().clone());
+                if let Some(key) = oldest {
+                    self.temp_bypasses.remove(&key);
+                }
+            }
+        }
         self.temp_bypasses.insert(domain.clone(), allow_until);
         Some(domain)
     }
@@ -245,6 +275,33 @@ mod tests {
             Some("test-malware.adgod.local")
         );
         assert!(!bs.is_threat("test-malware.adgod.local"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bounds_pending_tokens_and_temp_bypasses_and_prunes_expired() {
+        let tmp = std::env::temp_dir().join(format!("rg_bs_bounds_{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(tmp.join("filters"));
+        let bs = BrowsingSecurityEngine::new(&tmp);
+
+        let expired_ms = Utc::now().timestamp_millis() - 10_000;
+        bs.pending_tokens
+            .insert("expired-tok".into(), ("expired.example".into(), expired_ms));
+        for i in 0..(MAX_PENDING_TOKENS + 20) {
+            let _ = bs.create_bypass_token(&format!("tok-{i}.example"));
+        }
+        assert!(bs.pending_tokens.len() <= MAX_PENDING_TOKENS);
+        assert!(!bs.pending_tokens.contains_key("expired-tok"));
+
+        bs.temp_bypasses
+            .insert("expired-host.example".into(), expired_ms);
+        for i in 0..(MAX_TEMP_BYPASSES + 20) {
+            let tok = bs.create_bypass_token(&format!("bypass-{i}.example"));
+            assert!(bs.redeem_bypass_token(&tok).is_some());
+        }
+        assert!(bs.temp_bypasses.len() <= MAX_TEMP_BYPASSES);
+        assert!(!bs.temp_bypasses.contains_key("expired-host.example"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

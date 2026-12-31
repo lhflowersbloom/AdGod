@@ -6,12 +6,13 @@ use rcgen::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use time::{Duration, OffsetDateTime};
 
 #[cfg(target_os = "windows")]
@@ -76,10 +77,43 @@ struct CaMaterial {
     issuer_key: KeyPair,
 }
 
+struct LeafFlight {
+    state: Mutex<Option<Result<Arc<ServerConfig>, String>>>,
+    cv: Condvar,
+}
+
+struct LeafFlightGuard<'a> {
+    inflight: &'a Mutex<HashMap<String, Arc<LeafFlight>>>,
+    key: String,
+    flight: Arc<LeafFlight>,
+    completed: bool,
+}
+
+impl Drop for LeafFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut slot = self.flight.state.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(Err("Leaf certificate minting cancelled".into()));
+                self.flight.cv.notify_all();
+            }
+        }
+        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.flight))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CertificateAuthority {
     material: Arc<Mutex<CaMaterial>>,
     leaf_cache: Arc<Mutex<LruCache<String, Arc<ServerConfig>>>>,
+    inflight: Arc<Mutex<HashMap<String, Arc<LeafFlight>>>>,
+    generation: Arc<AtomicU64>,
     installed_flag: Arc<AtomicBool>,
     cert_path: Arc<String>,
     key_path: Arc<String>,
@@ -109,6 +143,8 @@ impl CertificateAuthority {
         Ok(Self {
             material: Arc::new(Mutex::new(material)),
             leaf_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1024).unwrap()))),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            generation: Arc::new(AtomicU64::new(0)),
             installed_flag: Arc::new(AtomicBool::new(installed)),
             cert_path: Arc::new(cert_path.to_string_lossy().to_string()),
             key_path: Arc::new(key_path.to_string_lossy().to_string()),
@@ -242,6 +278,7 @@ impl CertificateAuthority {
         let new_mat = Self::generate_and_save(cert_path, key_path)?;
         let der = new_mat.cert_der.clone();
         *material = new_mat;
+        self.generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut cache) = self.leaf_cache.lock() {
             cache.clear();
         }
@@ -268,11 +305,33 @@ impl CertificateAuthority {
         self.server_config_for_hosts(host, None)
     }
 
-    pub fn server_config_for_hosts(
+    pub fn cached_server_config_for_hosts(
         &self,
         primary: &str,
         extra_san: Option<&str>,
+    ) -> Option<Arc<ServerConfig>> {
+        let (_, _, cache_key) = Self::normalize_host_key(primary, extra_san);
+        let mut cache = self.leaf_cache.lock().ok()?;
+        cache.get(&cache_key).cloned()
+    }
+
+    pub async fn server_config_for_hosts_async(
+        &self,
+        primary: String,
+        extra_san: Option<String>,
     ) -> Result<Arc<ServerConfig>, String> {
+        if let Some(cfg) = self.cached_server_config_for_hosts(&primary, extra_san.as_deref()) {
+            return Ok(cfg);
+        }
+        let ca = self.clone();
+        tokio::task::spawn_blocking(move || {
+            ca.server_config_for_hosts(&primary, extra_san.as_deref())
+        })
+        .await
+        .map_err(|e| format!("Leaf cert task failed: {e}"))?
+    }
+
+    fn normalize_host_key(primary: &str, extra_san: Option<&str>) -> (String, Option<String>, String) {
         let clean_primary = primary.trim().trim_end_matches('.').to_ascii_lowercase();
         let clean_extra = extra_san
             .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
@@ -281,67 +340,135 @@ impl CertificateAuthority {
             Some(ex) => format!("{clean_primary}|{ex}"),
             None => clean_primary.clone(),
         };
+        (clean_primary, clean_extra, cache_key)
+    }
+
+    pub fn server_config_for_hosts(
+        &self,
+        primary: &str,
+        extra_san: Option<&str>,
+    ) -> Result<Arc<ServerConfig>, String> {
+        let (clean_primary, clean_extra, cache_key) = Self::normalize_host_key(primary, extra_san);
         if let Ok(mut cache) = self.leaf_cache.lock() {
             if let Some(cfg) = cache.get(&cache_key) {
                 return Ok(cfg.clone());
             }
         }
 
-        let (leaf_der, leaf_key_der, ca_der) = {
+        // Coalesce concurrent leaf certificate minting for the same host key.
+        let (flight, guard) = {
+            let mut map = self
+                .inflight
+                .lock()
+                .map_err(|_| "CA inflight mutex poisoned".to_string())?;
+            if let Some(existing) = map.get(&cache_key) {
+                (existing.clone(), None)
+            } else {
+                let flight = Arc::new(LeafFlight {
+                    state: Mutex::new(None),
+                    cv: Condvar::new(),
+                });
+                map.insert(cache_key.clone(), flight.clone());
+                let guard = LeafFlightGuard {
+                    inflight: &self.inflight,
+                    key: cache_key.clone(),
+                    flight: flight.clone(),
+                    completed: false,
+                };
+                (flight, Some(guard))
+            }
+        };
+
+        let Some(mut guard) = guard else {
+            let mut slot = flight
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while slot.is_none() {
+                slot = flight.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+            }
+            return slot
+                .as_ref()
+                .expect("wait loop ensured result")
+                .clone();
+        };
+
+        let mint_result = self.mint_and_cache_leaf(&clean_primary, clean_extra.as_deref(), &cache_key);
+        {
+            let mut slot = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(mint_result.clone());
+            flight.cv.notify_all();
+        }
+        guard.completed = true;
+        drop(guard);
+        mint_result
+    }
+
+    fn mint_and_cache_leaf(
+        &self,
+        clean_primary: &str,
+        clean_extra: Option<&str>,
+        cache_key: &str,
+    ) -> Result<Arc<ServerConfig>, String> {
+        if let Ok(mut cache) = self.leaf_cache.lock() {
+            if let Some(cfg) = cache.get(cache_key) {
+                return Ok(cfg.clone());
+            }
+        }
+
+        let gen_before = self.generation.load(Ordering::Acquire);
+
+        // Build parameters & generate keypair OUTSIDE the CA material lock.
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, clean_primary);
+        params.distinguished_name = dn;
+        params.use_authority_key_identifier_extension = true;
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let now = OffsetDateTime::now_utc();
+        params.not_before = now - Duration::days(1);
+        params.not_after = now + Duration::days(30);
+
+        let mut sans: Vec<SanType> = Vec::new();
+        let push_san = |target: &str, out: &mut Vec<SanType>| -> Result<(), String> {
+            if let Ok(ip) = target.parse::<IpAddr>() {
+                out.push(SanType::IpAddress(ip));
+            } else {
+                let dns_name = target
+                    .to_string()
+                    .try_into()
+                    .map_err(|_| format!("Invalid DNS name for cert: {target}"))?;
+                out.push(SanType::DnsName(dns_name));
+            }
+            Ok(())
+        };
+        push_san(clean_primary, &mut sans)?;
+        if let Some(ex) = clean_extra {
+            let _ = push_san(ex, &mut sans);
+        }
+        params.subject_alt_names = sans;
+
+        let leaf_key = KeyPair::generate().map_err(|e| format!("Leaf keygen err: {e}"))?;
+
+        let (leaf_der, ca_der) = {
             let mat = self
                 .material
                 .lock()
                 .map_err(|_| "CA mutex poisoned".to_string())?;
-            let mut params = CertificateParams::default();
-            let mut dn = DistinguishedName::new();
-            dn.push(DnType::CommonName, clean_primary.clone());
-            params.distinguished_name = dn;
-            params.use_authority_key_identifier_extension = true;
-            params.key_usages = vec![
-                KeyUsagePurpose::DigitalSignature,
-                KeyUsagePurpose::KeyEncipherment,
-            ];
-            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-            let now = OffsetDateTime::now_utc();
-            params.not_before = now - Duration::days(1);
-            params.not_after = now + Duration::days(30);
-
-            let mut sans: Vec<SanType> = Vec::new();
-            let push_san = |target: &str, out: &mut Vec<SanType>| -> Result<(), String> {
-                if let Ok(ip) = target.parse::<IpAddr>() {
-                    out.push(SanType::IpAddress(ip));
-                } else {
-                    let dns_name = target
-                        .to_string()
-                        .try_into()
-                        .map_err(|_| format!("Invalid DNS name for cert: {target}"))?;
-                    out.push(SanType::DnsName(dns_name));
-                }
-                Ok(())
-            };
-            push_san(&clean_primary, &mut sans)?;
-            if let Some(ex) = &clean_extra {
-                let _ = push_san(ex, &mut sans);
+            if self.generation.load(Ordering::Acquire) != gen_before {
+                return Err("CA changed during signing; retry the connection".into());
             }
-            params.subject_alt_names = sans;
-
-            let leaf_key = KeyPair::generate().map_err(|e| format!("Leaf keygen err: {e}"))?;
             let leaf_cert = params
                 .signed_by(&leaf_key, &mat.issuer_cert, &mat.issuer_key)
                 .map_err(|e| format!("Leaf signing err: {e}"))?;
-            (
-                leaf_cert.der().to_vec(),
-                leaf_key.serialize_der(),
-                mat.cert_der.clone(),
-            )
+            (leaf_cert.der().to_vec(), mat.cert_der.clone())
         };
+        let leaf_key_der = leaf_key.serialize_der();
 
-        // Regeneration takes these locks in the same order. Discard a leaf
-        // signed just before a concurrent rotation instead of caching it.
-        let current = self.material.lock().map_err(|_| "CA mutex poisoned")?;
-        if current.cert_der != ca_der {
-            return Err("CA changed during signing; retry the connection".into());
-        }
         let cert_chain = vec![CertificateDer::from(leaf_der), CertificateDer::from(ca_der)];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_der));
         let mut cfg = ServerConfig::builder_with_provider(
@@ -349,16 +476,21 @@ impl CertificateAuthority {
                 .cloned()
                 .ok_or("TLS provider not initialized")?,
         )
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_no_client_auth()
-            .with_single_cert(cert_chain, key)
-            .map_err(|e| format!("TLS ServerConfig build err: {e}"))?;
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, key)
+        .map_err(|e| format!("TLS ServerConfig build err: {e}"))?;
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let arc_cfg = Arc::new(cfg);
 
+        // Regeneration takes material -> leaf_cache in the same order.
+        let _mat = self.material.lock().map_err(|_| "CA mutex poisoned")?;
+        if self.generation.load(Ordering::Acquire) != gen_before {
+            return Err("CA changed during signing; retry the connection".into());
+        }
         if let Ok(mut cache) = self.leaf_cache.lock() {
-            cache.put(cache_key, arc_cfg.clone());
+            cache.put(cache_key.to_string(), arc_cfg.clone());
         }
         Ok(arc_cfg)
     }
@@ -393,7 +525,7 @@ mod tests {
 
     #[tokio::test]
     async fn regeneration_discards_cached_leaves_and_old_trust() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::install_crypto_provider();
         let tmp = std::env::temp_dir().join(format!("adgod_ca_rotate_{}", Uuid::new_v4()));
         let ca = CertificateAuthority::load_or_create(&tmp).unwrap();
         let original = ca.cert_der();
@@ -410,7 +542,7 @@ mod tests {
 
     #[tokio::test]
     async fn reloaded_ca_signs_leaf_trusted_by_original_root_der() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::install_crypto_provider();
         let tmp = std::env::temp_dir().join(format!("adgod_ca_reload_{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
 
@@ -421,7 +553,10 @@ mod tests {
         // Reload from disk (simulates app restart)
         let ca2 = CertificateAuthority::load_or_create(&tmp).unwrap();
         let server_cfg = ca2.server_config_for_host("example.test").unwrap();
-        assert_eq!(server_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!(
+            server_cfg.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
 
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(original_root_der)).unwrap();
@@ -458,7 +593,7 @@ mod tests {
 
     #[tokio::test]
     async fn leaf_cert_includes_both_sni_and_connect_ip() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::install_crypto_provider();
         let tmp = std::env::temp_dir().join(format!("adgod_ca_san_{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
 
@@ -517,6 +652,32 @@ mod tests {
         assert_eq!(&b2, b"OK");
 
         srv.await.unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_leaf_minting_coalesces_into_single_config() {
+        crate::install_crypto_provider();
+        let tmp = std::env::temp_dir().join(format!("adgod_ca_sf_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let ca = CertificateAuthority::load_or_create(&tmp).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let ca = ca.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    ca.server_config_for_host("coalesce.example.test").unwrap()
+                })
+            })
+            .collect();
+
+        let configs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for cfg in &configs[1..] {
+            assert!(Arc::ptr_eq(&configs[0], cfg));
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

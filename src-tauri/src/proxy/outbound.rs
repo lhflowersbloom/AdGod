@@ -651,7 +651,7 @@ mod tests {
         use crate::proxy::ca::CertificateAuthority;
         use rustls::{ClientConfig, RootCertStore};
         use tokio::net::TcpListener;
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::install_crypto_provider();
         let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let ca = CertificateAuthority::load_or_create(&tmp).unwrap();
         let tls = tokio_rustls::TlsAcceptor::from(ca.server_config_for_host("localhost").unwrap());

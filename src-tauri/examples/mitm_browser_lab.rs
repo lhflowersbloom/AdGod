@@ -25,7 +25,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::net::TcpListener;
@@ -294,7 +294,7 @@ fn load_optional_external_filters(settings: &mut AppSettings, tmp: &Path) {
 
 #[tokio::main]
 async fn main() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    adgod_lib::install_crypto_provider();
     let tmp = std::env::temp_dir().join(format!("adgod_dom_lab_{}", Uuid::new_v4()));
     fs::create_dir_all(tmp.join("filters")).unwrap();
 
@@ -353,7 +353,7 @@ async fn main() {
 
     let ctx = ProxyContext {
         data_dir: tmp.clone(),
-        settings: Arc::new(RwLock::new(settings.clone())),
+        settings: Arc::new(arc_swap::ArcSwap::from_pointee(settings.clone())),
         adblock,
         browsing_security,
         dns,

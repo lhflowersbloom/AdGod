@@ -39,6 +39,14 @@ pub fn update_tray_visual(app: &AppHandle, protection_on: bool) {
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "rcgen 0.13 x509-parser requires ring; unify TLS on ring to avoid compiling both ring and aws-lc-rs"
+)]
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -69,8 +77,8 @@ pub fn run() {
         native_bridge::run_native_host();
         return;
     }
-    // Install the rustls AWS-LC provider before any TLS operation.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // Install the rustls ring provider before any TLS operation.
+    install_crypto_provider();
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter("adgod_lib=info,warn")
@@ -189,20 +197,22 @@ pub fn run() {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let st = app_handle.state::<AppState>();
-                            let mut cfg = st.snapshot_settings();
-                            let proxy_url = crate::proxy::outbound::active_internal_proxy_url(&cfg);
-                            for sub in cfg.ad_blocker.subscriptions.iter_mut() {
-                                if sub.enabled && !sub.builtin {
-                                    let _ = engine::filter_updater::download_subscription(
-                                        sub,
-                                        &st.data_dir,
-                                        proxy_url.as_deref(),
-                                    )
-                                    .await;
+                            match commands::refresh_all_filters_shared(st.inner(), false, true)
+                                .await
+                            {
+                                Ok(summary) => {
+                                    tracing::info!(
+                                        "Tray filter update finished: {}/{} succeeded (threats={})",
+                                        summary.succeeded,
+                                        summary.attempted,
+                                        summary.threat_updated
+                                    );
+                                    let _ = app_handle.emit("filters-updated", true);
+                                }
+                                Err(err) => {
+                                    tracing::warn!("Tray filter update failed: {err}");
                                 }
                             }
-                            let _ = st.save_and_sync(cfg);
-                            let _ = app_handle.emit("filters-updated", true);
                         });
                     }
                     "quit" => {
@@ -328,6 +338,45 @@ pub fn run() {
                 }
             });
 
+            // Background auto-update scheduler for filter subscriptions & threat feed
+            let auto_state = state_for_setup.clone();
+            let app_auto = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let mut retry_after: Option<std::time::Instant> = None;
+                loop {
+                    let should_check = retry_after.is_none_or(|at| at <= std::time::Instant::now());
+                    if should_check {
+                        let cfg = auto_state.snapshot_settings();
+                        if engine::filter_updater::is_auto_update_due(&cfg, chrono::Utc::now()) {
+                            match commands::refresh_all_filters_shared(&auto_state, true, true)
+                                .await
+                            {
+                                Ok(summary) => {
+                                    if summary.succeeded > 0 || summary.threat_updated {
+                                        let _ = app_auto.emit("settings-synced", true);
+                                    }
+                                    if summary.attempted > summary.succeeded {
+                                        retry_after = Some(
+                                            std::time::Instant::now() + Duration::from_secs(3600),
+                                        );
+                                    } else {
+                                        retry_after = None;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!("Background filter auto-update failed: {err}");
+                                    retry_after = Some(
+                                        std::time::Instant::now() + Duration::from_secs(3600),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+                }
+            });
+
             // 4. Batched filtering log & stats emitter (every 150ms)
             let app_emit = app.handle().clone();
             let log_bus = state_for_setup.log_bus.clone();
@@ -342,8 +391,8 @@ pub fn run() {
                     if !batch.is_empty() {
                         let _ = app_emit.emit("filtering-log-batch", &batch);
                     }
-                    // Flush low-volume traffic as well; high-volume traffic flushes at the batch threshold.
-                    stats_db.flush_pending();
+                    // Schedule background flush for low-volume traffic without blocking Tokio workers.
+                    stats_db.trigger_flush();
                     tick_count += 1;
                     let stats_revision = stats_db.revision();
                     let current_hour = chrono::Utc::now().timestamp() / 3600;

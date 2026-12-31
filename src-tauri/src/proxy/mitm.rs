@@ -49,6 +49,7 @@ pub struct ProxyServer {
     proc_lookup: ProcessLookup,
     running: Arc<AsyncMutex<Option<RunningListener>>>,
     stop_token: Arc<RwLock<CancellationToken>>,
+    conn_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl ProxyServer {
@@ -59,6 +60,7 @@ impl ProxyServer {
             proc_lookup: ProcessLookup::new(),
             running: Arc::new(AsyncMutex::new(None)),
             stop_token: Arc::new(RwLock::new(CancellationToken::new())),
+            conn_slots: Arc::new(tokio::sync::Semaphore::new(512)),
         }
     }
 
@@ -141,8 +143,14 @@ impl ProxyServer {
                     res = listener.accept() => {
                         match res {
                             Ok((stream, peer_addr)) => {
+                                let Ok(permit) = server.conn_slots.clone().try_acquire_owned()
+                                else {
+                                    tracing::debug!("Proxy connection limit reached; dropping socket");
+                                    continue;
+                                };
                                 let srv = server.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     srv.handle_client(stream, peer_addr, port).await;
                                 });
                             }
@@ -194,11 +202,10 @@ impl ProxyServer {
                 if req.method() == Method::CONNECT {
                     Ok::<_, Infallible>(srv.handle_connect(req, proc_info, proxy_port).await)
                 } else if is_websocket_upgrade(&req) {
-                    Ok::<_, Infallible>(Response::builder()
-                        .status(StatusCode::NOT_IMPLEMENTED)
-                        .header("connection", "close")
-                        .body(full_body(Bytes::from_static(b"Plain WebSocket upgrade is unsupported by the HTTP filtering proxy. Use WSS or bypass this proxy for the site.")))
-                        .unwrap())
+                    Ok::<_, Infallible>(
+                        srv.handle_websocket_upgrade(req, false, None, proc_info, proxy_port)
+                            .await,
+                    )
                 } else {
                     Ok::<_, Infallible>(
                         handle_http_request(srv.ctx.clone(), req, "http", None, proc_info).await,
@@ -323,12 +330,7 @@ impl ProxyServer {
         }
 
         let (filter_traffic, _) = self.ctx.app_filtering_flags(&proc_info);
-        let cfg = self
-            .ctx
-            .settings
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let cfg = self.ctx.settings.load_full();
         let (company, category) = lookup_company_owned(&target_host);
 
         if cfg.protection_enabled && filter_traffic {
@@ -418,6 +420,326 @@ impl ProxyServer {
         let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
     }
 
+    async fn handle_websocket_upgrade(
+        &self,
+        req: Request<Incoming>,
+        is_tls: bool,
+        default_host: Option<&str>,
+        proc_info: crate::proxy::process_lookup::ProcessInfo,
+        proxy_port: u16,
+    ) -> Response<BoxBody> {
+        let start = Instant::now();
+        let default_port = if is_tls { 443u16 } else { 80u16 };
+        let uri = req.uri();
+        let host_header = uri
+            .authority()
+            .map(|a| a.to_string())
+            .or_else(|| default_host.map(str::to_string))
+            .or_else(|| {
+                req.headers()
+                    .get(hyper::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let (target_host, target_port) = split_host_port(&host_header, default_port);
+        if target_host.is_empty() {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(full_body(Bytes::from_static(b"Missing WebSocket Host")))
+                .unwrap();
+        }
+        if (target_host == "127.0.0.1" || target_host.eq_ignore_ascii_case("localhost"))
+            && target_port == proxy_port
+        {
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(full_body(Bytes::from_static(b"Proxy loop prevented")))
+                .unwrap();
+        }
+
+        let path_and_query = uri
+            .path_and_query()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let proto_label = if is_tls { "WSS" } else { "WS" };
+        let scheme = if is_tls { "wss" } else { "ws" };
+        let full_url = format!("{scheme}://{host_header}{path_and_query}");
+
+        let (filter_traffic, _) = self.ctx.app_filtering_flags(&proc_info);
+        let cfg = self.ctx.settings.load_full();
+        let protection_on = cfg.protection_enabled && filter_traffic;
+        let (company, category) = lookup_company_owned(&target_host);
+
+        if protection_on
+            && cfg.browsing_security.enabled
+            && self.ctx.browsing_security.is_threat(&target_host)
+        {
+            self.ctx.record_app_seen(&proc_info, true);
+            self.ctx.log_bus.push(FilterLogEvent::new(
+                proto_label,
+                "UPGRADE",
+                &full_url,
+                &target_host,
+                "websocket",
+                LogStatus::Threat,
+                Some(403),
+                &proc_info.exe_name,
+                &company,
+                "Malware / Phishing",
+                Some(format!("||{target_host}^ (Threat DB)")),
+                Some("浏览安全威胁库".into()),
+                vec![],
+                0,
+                start.elapsed().as_millis() as u64,
+            ));
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(full_body(Bytes::from_static(b"Blocked by AdGod")))
+                .unwrap();
+        }
+
+        if protection_on {
+            if let Some(rule) = self.ctx.dns.is_domain_blocked(&target_host) {
+                self.ctx.record_app_seen(&proc_info, true);
+                self.ctx.log_bus.push(FilterLogEvent::new(
+                    proto_label,
+                    "UPGRADE",
+                    &full_url,
+                    &target_host,
+                    "websocket",
+                    LogStatus::Blocked,
+                    Some(403),
+                    &proc_info.exe_name,
+                    &company,
+                    &category,
+                    Some(rule),
+                    Some("DNS 过滤列表".into()),
+                    vec![],
+                    0,
+                    start.elapsed().as_millis() as u64,
+                ));
+                return Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(full_body(Bytes::from_static(b"Blocked by AdGod")))
+                    .unwrap();
+            }
+        }
+
+        let (tcp, used_proxy) = match connect_tcp_for_host(&target_host, target_port, &cfg).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                return Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(full_body(Bytes::from(format!(
+                        "WebSocket upstream connect failed: {e}"
+                    ))))
+                    .unwrap();
+            }
+        };
+
+        trait WsStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+        impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> WsStream for T {}
+
+        let mut upstream: Box<dyn WsStream> = if is_tls {
+            static WS_TLS: std::sync::OnceLock<tokio_rustls::TlsConnector> =
+                std::sync::OnceLock::new();
+            let connector = WS_TLS.get_or_init(|| {
+                let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
+                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let mut tls_cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(
+                    rustls::crypto::CryptoProvider::get_default()
+                        .cloned()
+                        .expect("TLS provider not initialized"),
+                )
+                .with_safe_default_protocol_versions()
+                .expect("valid TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+                tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+                tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
+            });
+            let Ok(server_name) =
+                tokio_rustls::rustls::pki_types::ServerName::try_from(target_host.clone())
+            else {
+                return Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(full_body(Bytes::from_static(b"Invalid WebSocket server name")))
+                    .unwrap();
+            };
+            match tokio::time::timeout(Duration::from_secs(10), connector.connect(server_name, tcp))
+                .await
+            {
+                Ok(Ok(tls)) => Box::new(tls),
+                Ok(Err(e)) => {
+                    return Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .body(full_body(Bytes::from(format!("WebSocket TLS error: {e}"))))
+                        .unwrap();
+                }
+                Err(_) => {
+                    return Response::builder()
+                        .status(StatusCode::GATEWAY_TIMEOUT)
+                        .body(full_body(Bytes::from_static(b"WebSocket TLS timeout")))
+                        .unwrap();
+                }
+            }
+        } else {
+            Box::new(tcp)
+        };
+
+        let mut raw_req = format!("GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\n");
+        for (name, val) in req.headers() {
+            let lower = name.as_str();
+            if lower.eq_ignore_ascii_case("host")
+                || lower.eq_ignore_ascii_case("proxy-connection")
+                || lower.eq_ignore_ascii_case("proxy-authorization")
+            {
+                continue;
+            }
+            if let Ok(v) = val.to_str() {
+                raw_req.push_str(name.as_str());
+                raw_req.push_str(": ");
+                raw_req.push_str(v);
+                raw_req.push_str("\r\n");
+            }
+        }
+        raw_req.push_str("\r\n");
+
+        if tokio::time::timeout(Duration::from_secs(10), async {
+            upstream.write_all(raw_req.as_bytes()).await?;
+            upstream.flush().await
+        })
+        .await
+        .map_err(|_| ())
+        .and_then(|r| r.map_err(|_| ()))
+        .is_err()
+        {
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(full_body(Bytes::from_static(
+                    b"WebSocket upstream write failed",
+                )))
+                .unwrap();
+        }
+
+        const MAX_WS_HEADER_BYTES: usize = 16 * 1024;
+        let mut resp_buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        let header_end = match tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return Ok(pos);
+                }
+                if resp_buf.len() >= MAX_WS_HEADER_BYTES {
+                    return Err("Response header too large");
+                }
+                let n = upstream
+                    .read(&mut tmp)
+                    .await
+                    .map_err(|_| "Upstream read failed")?;
+                if n == 0 {
+                    return Err("Upstream closed before handshake completed");
+                }
+                resp_buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        {
+            Ok(Ok(pos)) => pos,
+            Ok(Err(msg)) => {
+                return Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(full_body(Bytes::from(msg)))
+                    .unwrap();
+            }
+            Err(_) => {
+                return Response::builder()
+                    .status(StatusCode::GATEWAY_TIMEOUT)
+                    .body(full_body(Bytes::from_static(
+                        b"WebSocket upstream handshake timed out",
+                    )))
+                    .unwrap();
+            }
+        };
+
+        let header_text = String::from_utf8_lossy(&resp_buf[..header_end]);
+        let leftover = resp_buf[header_end + 4..].to_vec();
+        let mut lines = header_text.split("\r\n");
+        let status_code = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+
+        if status_code != StatusCode::SWITCHING_PROTOCOLS {
+            return Response::builder()
+                .status(status_code)
+                .body(full_body(Bytes::from(format!(
+                    "WebSocket upstream returned {status_code}"
+                ))))
+                .unwrap();
+        }
+
+        let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                if let (Ok(name), Ok(val)) = (
+                    hyper::header::HeaderName::from_bytes(k.as_bytes()),
+                    hyper::header::HeaderValue::from_str(v),
+                ) {
+                    builder = builder.header(name, val);
+                }
+            }
+        }
+
+        self.ctx.record_app_seen(&proc_info, false);
+        self.ctx.log_bus.push(FilterLogEvent::new(
+            proto_label,
+            "UPGRADE",
+            &full_url,
+            &target_host,
+            "websocket",
+            LogStatus::Allowed,
+            Some(101),
+            &proc_info.exe_name,
+            &company,
+            &category,
+            None,
+            Some(
+                if used_proxy {
+                    "WebSocket → 链式代理"
+                } else {
+                    "WebSocket 隧道"
+                }
+                .into(),
+            ),
+            if used_proxy {
+                vec!["Via Proxy".into()]
+            } else {
+                vec![]
+            },
+            0,
+            start.elapsed().as_millis() as u64,
+        ));
+
+        tokio::spawn(async move {
+            let Ok(upgraded) = hyper::upgrade::on(req).await else {
+                return;
+            };
+            let mut client_io = TokioIo::new(upgraded);
+            if !leftover.is_empty() && client_io.write_all(&leftover).await.is_err() {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream).await;
+        });
+
+        builder.body(full_body(Bytes::new())).unwrap()
+    }
+
     async fn handle_connect(
         &self,
         req: Request<Incoming>,
@@ -450,12 +772,7 @@ impl ProxyServer {
         }
 
         let (filter_traffic, filter_https) = self.ctx.app_filtering_flags(&proc_info);
-        let cfg = self
-            .ctx
-            .settings
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let cfg = self.ctx.settings.load_full();
         let protection_on = cfg.protection_enabled && filter_traffic;
         let (company, category) = lookup_company_owned(&target_host);
 
@@ -601,6 +918,7 @@ impl ProxyServer {
 
         // HTTPS MITM decryption via SNI-aware LazyConfigAcceptor (only when Root CA is trusted)
         let ca = self.ca.clone();
+        let srv_inner = self.clone();
         let bypass_pinned = cfg.network.bypass_pinned_certs;
 
         tokio::spawn(async move {
@@ -654,7 +972,16 @@ impl ProxyServer {
                 _ => (host_clone.as_str(), None),
             };
 
-            let server_cfg = match ca.server_config_for_hosts(primary_host, extra_san) {
+            let server_cfg = match tokio::time::timeout_at(
+                deadline,
+                ca.server_config_for_hosts_async(
+                    primary_host.to_string(),
+                    extra_san.map(str::to_string),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| Err("TLS certificate mint timed out".into()))
+            {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::debug!("Cert mint failed for {primary_host}: {e}");
@@ -711,15 +1038,21 @@ impl ProxyServer {
 
             let inner_service = service_fn(move |inner_req: Request<Incoming>| {
                 let ctx = ctx.clone();
+                let srv = srv_inner.clone();
                 let proc_info = proc_info.clone();
                 let host = host_for_req.clone();
                 async move {
                     if is_websocket_upgrade(&inner_req) {
-                        return Ok::<_, Infallible>(Response::builder()
-                            .status(StatusCode::NOT_IMPLEMENTED)
-                            .header("connection", "close")
-                            .body(full_body(Bytes::from_static(b"WebSocket through HTTPS MITM is unsupported; exclude this host from HTTPS filtering.")))
-                            .unwrap());
+                        return Ok::<_, Infallible>(
+                            srv.handle_websocket_upgrade(
+                                inner_req,
+                                true,
+                                Some(&host),
+                                proc_info,
+                                proxy_port,
+                            )
+                            .await,
+                        );
                     }
                     Ok::<_, Infallible>(
                         handle_http_request(ctx, inner_req, "https", Some(&host), proc_info).await,
@@ -727,12 +1060,18 @@ impl ProxyServer {
                 }
             });
 
-            let _ = http1::Builder::new()
+            let mut builder = hyper_util::server::conn::auto::Builder::new(
+                hyper_util::rt::TokioExecutor::new(),
+            );
+            builder
+                .http1()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(30))
                 .preserve_header_case(true)
-                .title_case_headers(true)
-                .serve_connection(inner_io, inner_service)
+                .title_case_headers(true);
+            builder.http2().timer(TokioTimer::new());
+            let _ = builder
+                .serve_connection_with_upgrades(inner_io, inner_service)
                 .await;
         });
 
@@ -833,7 +1172,7 @@ mod tests {
     use http_body_util::BodyExt;
     use std::fs;
     use std::io::Write;
-    use std::sync::{Arc, RwLock};
+    use std::sync::Arc;
     use uuid::Uuid;
 
     #[test]
@@ -1180,7 +1519,7 @@ mod tests {
     }
 
     async fn run_loopback(benchmark: bool) {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::install_crypto_provider();
         let tmp = std::env::temp_dir().join(format!("adgod_proxy_e2e_{}", Uuid::new_v4()));
         fs::create_dir_all(tmp.join("filters")).unwrap();
         let scenario = if benchmark {
@@ -1426,7 +1765,7 @@ mod tests {
         };
         let ctx = ProxyContext {
             data_dir: tmp.clone(),
-            settings: Arc::new(RwLock::new(settings.clone())),
+            settings: Arc::new(arc_swap::ArcSwap::from_pointee(settings.clone())),
             adblock,
             browsing_security: bs,
             dns,
@@ -1623,10 +1962,10 @@ mod tests {
             assert!(ws_head.len() < 2048);
         }
         let ws_response = String::from_utf8_lossy(&ws_head);
-        assert!(ws_response.starts_with("HTTP/1.1 501"));
+        assert!(ws_response.starts_with("HTTP/1.1 200"), "ws_response={ws_response}");
         let mut ws_body = Vec::new();
         ws.read_to_end(&mut ws_body).await.unwrap();
-        assert!(String::from_utf8_lossy(&ws_body).contains("WebSocket upgrade is unsupported"));
+        assert!(String::from_utf8_lossy(&ws_body).contains("WebSocket upstream returned 200"));
 
         // Test C: Regression test — non-HTML gzip bytes pass through untouched (no double decompression!)
         let gz_resp = client
@@ -1747,14 +2086,15 @@ mod tests {
         // A later CONNECT to the same host must skip MITM and tunnel directly.
         let fallback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fallback_port = fallback_listener.local_addr().unwrap().port();
-        {
-            let mut cfg = ctx.settings.write().unwrap();
+        ctx.settings.rcu(|cur| {
+            let mut cfg = cur.as_ref().clone();
             cfg.outbound_proxy.auto_chain = true;
             cfg.outbound_proxy.bypass_lan = false;
             cfg.outbound_proxy.auto_detected_proxy =
                 Some(format!("http://127.0.0.1:{fallback_port}"));
             cfg.outbound_proxy.fallback_to_direct = false;
-        }
+            Arc::new(cfg)
+        });
         let fallback_server = tokio::spawn(async move {
             let (mut stream, _) = fallback_listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -1847,7 +2187,7 @@ mod tests {
 
     #[tokio::test]
     async fn chains_through_upstream_proxy_and_accepts_socks5_inbound() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::install_crypto_provider();
         let tmp = std::env::temp_dir().join(format!("adgod_chain_e2e_{}", Uuid::new_v4()));
         fs::create_dir_all(tmp.join("filters")).unwrap();
 
@@ -1941,7 +2281,7 @@ mod tests {
         settings.outbound_proxy.bypass_lan = false;
         settings.outbound_proxy.auto_detected_proxy = Some(format!("http://127.0.0.1:{up_port}"));
 
-        let settings_arc = Arc::new(RwLock::new(settings.clone()));
+        let settings_arc = Arc::new(arc_swap::ArcSwap::from_pointee(settings.clone()));
         let adblock = AdblockManager::new(&settings, &tmp);
         let bs = BrowsingSecurityEngine::new(&tmp);
         let log_bus = LogBus::new();
@@ -1995,9 +2335,11 @@ mod tests {
 
         // B. Standalone proxy mode: protection_enabled = false, outbound_proxy.enabled = true
         //    Traffic still chains via upstream proxy, WITHOUT ad-blocking / CSS injection
-        if let Ok(mut guard) = settings_arc.write() {
-            guard.protection_enabled = false;
-        }
+        settings_arc.rcu(|cur| {
+            let mut next = cur.as_ref().clone();
+            next.protection_enabled = false;
+            Arc::new(next)
+        });
         let resp_standalone = client
             .get(format!("http://127.0.0.1:{origin_port}/standalone"))
             .send()
@@ -2015,9 +2357,11 @@ mod tests {
         assert!(!body_standalone.contains("adgod-cosmetic"));
 
         // Re-enable for SOCKS5 check
-        if let Ok(mut guard) = settings_arc.write() {
-            guard.protection_enabled = true;
-        }
+        settings_arc.rcu(|cur| {
+            let mut next = cur.as_ref().clone();
+            next.protection_enabled = true;
+            Arc::new(next)
+        });
 
         // B. Mixed SOCKS5 inbound handshake succeeds directly on the same port
         let mut s = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
@@ -2043,6 +2387,107 @@ mod tests {
         s.read_to_end(&mut raw).await.unwrap();
         assert!(String::from_utf8_lossy(&raw).contains("ORIGIN_OK"));
 
+        server.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn forwards_plain_websocket_upgrade_bidirectionally() {
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let ws_origin = tokio::spawn(async move {
+            let (mut sock, _) = ws_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let mut got = Vec::new();
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&got);
+            assert!(req.contains("Upgrade: websocket") || req.contains("upgrade: websocket"));
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\nREADY",
+            )
+            .await
+            .unwrap();
+            let mut ping = [0u8; 4];
+            sock.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"PING");
+            sock.write_all(b"PONG").await.unwrap();
+        });
+
+        let tmp = std::env::temp_dir().join(format!("adgod_ws_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("filters")).unwrap();
+        let settings = AppSettings::default();
+        let log_bus = LogBus::new();
+        let stats_db = StatsDb::open(&tmp.join("stats.db")).unwrap();
+        let dns = DnsService::new(&settings, &tmp, log_bus.clone(), stats_db.clone());
+        let ca = CertificateAuthority::load_or_create(&tmp).unwrap();
+        let ctx = ProxyContext {
+            data_dir: tmp.clone(),
+            settings: Arc::new(arc_swap::ArcSwap::from_pointee(settings.clone())),
+            adblock: AdblockManager::new_fast(&settings),
+            browsing_security: BrowsingSecurityEngine::new(&tmp),
+            dns: dns.clone(),
+            log_bus: log_bus.clone(),
+            stats_db,
+            upstream_direct: ProxyContext::build_direct_client(dns),
+            upstream_proxied: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            pinned_bypass_hosts: Arc::new(DashSet::new()),
+            tls_fail_counts: Arc::new(DashMap::new()),
+            auto_bypass_https_apps: Arc::new(DashSet::new()),
+            discovered_apps: Arc::new(DashMap::new()),
+        };
+        let server = ProxyServer::new(ctx, ca);
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        server.ensure_started("127.0.0.1".into(), proxy_port).await.unwrap();
+
+        let mut client = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+            .await
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{ws_port}/chat HTTP/1.1\r\nHost: 127.0.0.1:{ws_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let mut resp = Vec::new();
+        let mut tmp_buf = [0u8; 512];
+        let header_end = loop {
+            let n = client.read(&mut tmp_buf).await.unwrap();
+            assert!(n > 0);
+            resp.extend_from_slice(&tmp_buf[..n]);
+            if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let header = String::from_utf8_lossy(&resp[..header_end]);
+        assert!(header.contains("101 Switching Protocols"), "header={header}");
+        let mut body_tail = resp[header_end + 4..].to_vec();
+        while body_tail.len() < 5 {
+            let n = client.read(&mut tmp_buf).await.unwrap();
+            body_tail.extend_from_slice(&tmp_buf[..n]);
+        }
+        assert_eq!(&body_tail[..5], b"READY");
+
+        client.write_all(b"PING").await.unwrap();
+        let mut pong = [0u8; 4];
+        client.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"PONG");
+
+        ws_origin.await.unwrap();
         server.stop();
         let _ = fs::remove_dir_all(&tmp);
     }

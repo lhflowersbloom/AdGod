@@ -983,6 +983,30 @@
   border-bottom: none;
 }
 
+.log-table tbody tr:not(.virtual-spacer) {
+  height: 36px;
+}
+
+.log-table tbody tr:not(.virtual-spacer) td {
+  height: 36px;
+  padding: 0 12px;
+  line-height: 36px;
+  white-space: nowrap;
+}
+
+.data-table tbody tr.virtual-spacer,
+.data-table tbody tr.virtual-spacer:hover {
+  cursor: default;
+  background: transparent;
+}
+
+.data-table tbody tr.virtual-spacer td {
+  padding: 0;
+  border: none;
+  line-height: 0;
+  font-size: 0;
+}
+
 .mono {
   font-family: var(--font-mono);
 }

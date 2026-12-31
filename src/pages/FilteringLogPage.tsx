@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pause, Play, Search, Trash2, ScrollText, ChevronLeft } from "lucide-react";
 import type { Dict } from "../i18n/zh-CN";
 import type { FilterLogEvent } from "../types/ipc";
@@ -16,6 +16,9 @@ interface FilteringLogPageProps {
 
 type LogFilter = "all" | "blocked" | "allowed" | "modified" | "threat" | "dns";
 
+const ROW_HEIGHT = 36;
+const OVERSCAN = 12;
+
 export function FilteringLogPage({
   dict,
   logs,
@@ -28,6 +31,31 @@ export function FilteringLogPage({
   const [filter, setFilter] = useState<LogFilter>("all");
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<FilterLogEvent | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(560);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    setViewportHeight(el.clientHeight || 560);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height;
+      if (h && h > 0) setViewportHeight(h);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
 
   const visibleLogs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -44,6 +72,35 @@ export function FilteringLogPage({
       );
     });
   }, [logs, filter, search]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, visibleLogs.length * ROW_HEIGHT - viewportHeight);
+    if (el.scrollTop > maxScroll) {
+      el.scrollTop = 0;
+      setScrollTop(0);
+    }
+  }, [filter, search, visibleLogs.length, viewportHeight]);
+
+  const handleScroll = () => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollContainerRef.current;
+      if (el) setScrollTop(el.scrollTop);
+    });
+  };
+
+  const totalRows = visibleLogs.length;
+  const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+  const endIndex = Math.min(
+    totalRows,
+    Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN
+  );
+  const topSpacerHeight = startIndex * ROW_HEIGHT;
+  const bottomSpacerHeight = Math.max(0, (totalRows - endIndex) * ROW_HEIGHT);
+  const renderedRows = visibleLogs.slice(startIndex, endIndex);
 
   const statusBadge = (item: FilterLogEvent) => {
     if (item.status === "blocked") {
@@ -138,14 +195,19 @@ export function FilteringLogPage({
         </span>
       </div>
 
-      <div className="table-scroll" style={{ flex: 1, minHeight: 0 }}>
+      <div
+        ref={scrollContainerRef}
+        className="table-scroll"
+        style={{ flex: 1, minHeight: 0 }}
+        onScroll={handleScroll}
+      >
         {visibleLogs.length === 0 ? (
           <div className="empty-state">
             <ScrollText size={30} style={{ opacity: 0.4 }} />
             <p>{dict.log.empty}</p>
           </div>
         ) : (
-          <table className="data-table">
+          <table className="data-table log-table">
             <thead>
               <tr>
                 <th>{dict.log.cols.time}</th>
@@ -159,7 +221,12 @@ export function FilteringLogPage({
               </tr>
             </thead>
             <tbody>
-              {visibleLogs.map((item) => (
+              {topSpacerHeight > 0 && (
+                <tr className="virtual-spacer" aria-hidden="true">
+                  <td colSpan={8} style={{ height: topSpacerHeight }} />
+                </tr>
+              )}
+              {renderedRows.map((item) => (
                 <tr key={item.id} onClick={() => setSelected(item)}>
                   <td className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
                     {new Date(item.timestampMs).toLocaleTimeString()}
@@ -191,6 +258,11 @@ export function FilteringLogPage({
                   </td>
                 </tr>
               ))}
+              {bottomSpacerHeight > 0 && (
+                <tr className="virtual-spacer" aria-hidden="true">
+                  <td colSpan={8} style={{ height: bottomSpacerHeight }} />
+                </tr>
+              )}
             </tbody>
           </table>
         )}

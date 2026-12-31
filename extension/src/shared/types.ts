@@ -179,7 +179,15 @@ export type RuntimeMessage =
   | { type: "REFRESH_DESKTOP_STATUS"; domain?: string }
   | { type: "SHOW_TOAST"; text: string; kind?: "ok" | "err" | "info" }
   | { type: "REFRESH_COSMETIC" }
-  | { type: "INJECT_SCRIPTLETS"; calls: { name: string; args: string[] }[] };
+  | { type: "INJECT_SCRIPTLETS"; calls: { name: string; args: string[] }[] }
+  | { type: "GET_PAGE_COSMETICS"; hostname: string };
+
+export interface PageCosmeticsResponse {
+  selectors: string[];
+  exceptions: string[];
+  scriptlets: { name: string; args: string[] }[];
+  scriptletExceptionRules: string[];
+}
 
 export const DEFAULT_TRACKING_PARAMS = [
   "utm_source",

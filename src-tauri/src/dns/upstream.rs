@@ -2,12 +2,14 @@ use crate::config::models::{DnsProtocol, DnsServerPreset};
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RecordType};
 use lru::LruCache;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
@@ -15,15 +17,72 @@ use tokio_rustls::TlsConnector;
 const MAX_DNS_WIRE_BYTES: usize = u16::MAX as usize;
 const DNS_IO_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_DOH_CLIENTS: usize = 16;
+const MAX_DOT_IDLE_PER_HOST: usize = 4;
+const MAX_DOT_POOL_KEYS: usize = 16;
+const DOT_IDLE_TTL: Duration = Duration::from_secs(30);
 
 type ClientKey = (String, Option<String>, Option<String>);
 type ClientSlot = Arc<OnceLock<Result<reqwest::Client, String>>>;
 static DOH_CLIENTS: OnceLock<Mutex<LruCache<ClientKey, ClientSlot>>> = OnceLock::new();
 
+struct IdleDotConn {
+    stream: TlsStream<TcpStream>,
+    last_used: Instant,
+}
+
+type DotPoolKey = (SocketAddr, String);
+static DOT_POOL: OnceLock<Mutex<HashMap<DotPoolKey, Vec<IdleDotConn>>>> = OnceLock::new();
+
+fn reset_dot_pool() {
+    if let Some(pool) = DOT_POOL.get() {
+        pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 pub(crate) fn reset_doh_clients() {
     if let Some(clients) = DOH_CLIENTS.get() {
         clients.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+    reset_dot_pool();
+}
+
+fn take_pooled_dot(key: &DotPoolKey) -> Option<TlsStream<TcpStream>> {
+    let pool = DOT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let list = map.get_mut(key)?;
+    list.retain(|entry| now.saturating_duration_since(entry.last_used) <= DOT_IDLE_TTL);
+    let conn = list.pop().map(|entry| entry.stream);
+    if list.is_empty() {
+        map.remove(key);
+    }
+    conn
+}
+
+fn put_pooled_dot(key: DotPoolKey, stream: TlsStream<TcpStream>) {
+    let pool = DOT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if !map.contains_key(&key) && map.len() >= MAX_DOT_POOL_KEYS {
+        map.retain(|_, list| {
+            list.retain(|entry| now.saturating_duration_since(entry.last_used) <= DOT_IDLE_TTL);
+            !list.is_empty()
+        });
+        if map.len() >= MAX_DOT_POOL_KEYS {
+            if let Some(evict_key) = map.keys().next().cloned() {
+                map.remove(&evict_key);
+            }
+        }
+    }
+    let list = map.entry(key).or_default();
+    list.retain(|entry| now.saturating_duration_since(entry.last_used) <= DOT_IDLE_TTL);
+    if list.len() >= MAX_DOT_IDLE_PER_HOST {
+        list.remove(0);
+    }
+    list.push(IdleDotConn {
+        stream,
+        last_used: now,
+    });
 }
 
 fn doh_client(
@@ -182,6 +241,71 @@ async fn forward_doh(
     read_doh(resp).await
 }
 
+async fn exchange_dot_on_stream(
+    tls: &mut TlsStream<TcpStream>,
+    query_wire: &[u8],
+) -> Result<Vec<u8>, String> {
+    let len = (query_wire.len() as u16).to_be_bytes();
+    tokio::time::timeout(DNS_IO_TIMEOUT, tls.write_all(&len))
+        .await
+        .map_err(|_| "DoT write length timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+    tokio::time::timeout(DNS_IO_TIMEOUT, tls.write_all(query_wire))
+        .await
+        .map_err(|_| "DoT write body timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+    tokio::time::timeout(DNS_IO_TIMEOUT, tls.flush())
+        .await
+        .map_err(|_| "DoT flush timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+
+    let mut resp_len_buf = [0u8; 2];
+    tokio::time::timeout(DNS_IO_TIMEOUT, tls.read_exact(&mut resp_len_buf))
+        .await
+        .map_err(|_| "DoT read length timeout".to_string())?
+        .map_err(|e| format!("DoT read length err: {e}"))?;
+    let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
+    if resp_len < 12 {
+        return Err("DoT response is shorter than a DNS header".to_string());
+    }
+    let mut buf = vec![0u8; resp_len];
+    tokio::time::timeout(DNS_IO_TIMEOUT, tls.read_exact(&mut buf))
+        .await
+        .map_err(|_| "DoT read body timeout".to_string())?
+        .map_err(|e| format!("DoT read body err: {e}"))?;
+    Ok(buf)
+}
+
+async fn forward_dot_with_connector(
+    connector: &TlsConnector,
+    target_addr: SocketAddr,
+    host: &str,
+    query_wire: &[u8],
+) -> Result<Vec<u8>, String> {
+    let key = (target_addr, host.to_ascii_lowercase());
+    if let Some(mut pooled) = take_pooled_dot(&key) {
+        if let Ok(resp) = exchange_dot_on_stream(&mut pooled, query_wire).await {
+            put_pooled_dot(key, pooled);
+            return Ok(resp);
+        }
+    }
+
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|_| "Invalid DoT server name".to_string())?;
+    let tcp = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(target_addr))
+        .await
+        .map_err(|_| "DoT TCP connect timeout".to_string())?
+        .map_err(|e| format!("DoT TCP connect error: {e}"))?;
+    let mut tls = tokio::time::timeout(Duration::from_secs(4), connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "DoT TLS timeout".to_string())?
+        .map_err(|e| format!("DoT TLS error: {e}"))?;
+
+    let resp = exchange_dot_on_stream(&mut tls, query_wire).await?;
+    put_pooled_dot(key, tls);
+    Ok(resp)
+}
+
 async fn forward_dot(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<u8>, String> {
     let host_raw = server
         .endpoint
@@ -218,58 +342,18 @@ async fn forward_dot(server: &DnsServerPreset, query_wire: &[u8]) -> Result<Vec<
     let connector = CONNECTOR.get_or_init(|| {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls_cfg = ClientConfig::builder_with_provider(
-        rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .expect("TLS provider not initialized"),
-    )
+        let tls_cfg = ClientConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .expect("TLS provider not initialized"),
+        )
         .with_safe_default_protocol_versions()
         .expect("valid TLS protocol versions")
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
         TlsConnector::from(Arc::new(tls_cfg))
     });
-    let server_name = ServerName::try_from(host.to_string())
-        .map_err(|_| "Invalid DoT server name".to_string())?;
-
-    let tcp = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(target_addr))
-        .await
-        .map_err(|_| "DoT TCP connect timeout".to_string())?
-        .map_err(|e| format!("DoT TCP connect error: {e}"))?;
-    let mut tls = tokio::time::timeout(Duration::from_secs(4), connector.connect(server_name, tcp))
-        .await
-        .map_err(|_| "DoT TLS timeout".to_string())?
-        .map_err(|e| format!("DoT TLS error: {e}"))?;
-
-    let len = (query_wire.len() as u16).to_be_bytes();
-    tokio::time::timeout(DNS_IO_TIMEOUT, tls.write_all(&len))
-        .await
-        .map_err(|_| "DoT write length timeout".to_string())?
-        .map_err(|e| e.to_string())?;
-    tokio::time::timeout(DNS_IO_TIMEOUT, tls.write_all(query_wire))
-        .await
-        .map_err(|_| "DoT write body timeout".to_string())?
-        .map_err(|e| e.to_string())?;
-    tokio::time::timeout(DNS_IO_TIMEOUT, tls.flush())
-        .await
-        .map_err(|_| "DoT flush timeout".to_string())?
-        .map_err(|e| e.to_string())?;
-
-    let mut resp_len_buf = [0u8; 2];
-    tokio::time::timeout(DNS_IO_TIMEOUT, tls.read_exact(&mut resp_len_buf))
-        .await
-        .map_err(|_| "DoT read length timeout".to_string())?
-        .map_err(|e| format!("DoT read length err: {e}"))?;
-    let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
-    if resp_len < 12 {
-        return Err("DoT response is shorter than a DNS header".to_string());
-    }
-    let mut buf = vec![0u8; resp_len];
-    tokio::time::timeout(DNS_IO_TIMEOUT, tls.read_exact(&mut buf))
-        .await
-        .map_err(|_| "DoT read body timeout".to_string())?
-        .map_err(|e| format!("DoT read body err: {e}"))?;
-    Ok(buf)
+    forward_dot_with_connector(connector, target_addr, host, query_wire).await
 }
 
 async fn forward_udp(
@@ -322,7 +406,7 @@ async fn forward_udp(
     Err("Too many unrelated UDP replies".into())
 }
 
-pub fn build_a_query(domain: &str, tx_id: u16) -> Result<Vec<u8>, String> {
+pub fn build_dns_query(domain: &str, qtype: RecordType, tx_id: u16) -> Result<Vec<u8>, String> {
     let mut msg = Message::new();
     msg.set_id(tx_id);
     msg.set_message_type(MessageType::Query);
@@ -334,8 +418,12 @@ pub fn build_a_query(domain: &str, tx_id: u16) -> Result<Vec<u8>, String> {
         format!("{domain}.")
     };
     let name = Name::from_str(&fqdn).map_err(|e| e.to_string())?;
-    msg.add_query(Query::query(name, RecordType::A));
+    msg.add_query(Query::query(name, qtype));
     msg.to_vec().map_err(|e| e.to_string())
+}
+
+pub fn build_a_query(domain: &str, tx_id: u16) -> Result<Vec<u8>, String> {
+    build_dns_query(domain, RecordType::A, tx_id)
 }
 
 pub async fn measure_server_latency(
@@ -443,5 +531,100 @@ mod tests {
             mock.abort();
             let _ = mock.await;
         }
+    }
+
+    #[tokio::test]
+    async fn dot_reuses_pooled_tls_connection() {
+        use rcgen::generate_simple_self_signed;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::TlsAcceptor;
+
+        crate::install_crypto_provider();
+        let certified = generate_simple_self_signed(vec!["dot.local".to_string()]).unwrap();
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.key_pair.serialize_der(),
+        ));
+        let provider = tokio_rustls::rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap();
+        let server_cfg = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert_der.to_vec())], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let mut root_store = RootCertStore::empty();
+        root_store.add(CertificateDer::from(cert_der.to_vec())).unwrap();
+        let client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = accepted.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { break };
+                accepted_srv.fetch_add(1, Ordering::Relaxed);
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else { return };
+                    loop {
+                        let mut len_buf = [0u8; 2];
+                        if tls.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let len = u16::from_be_bytes(len_buf) as usize;
+                        let mut req_buf = vec![0u8; len];
+                        if tls.read_exact(&mut req_buf).await.is_err() {
+                            break;
+                        }
+                        let req = Message::from_vec(&req_buf).unwrap();
+                        let mut resp = Message::new();
+                        resp.set_id(req.id());
+                        resp.set_message_type(MessageType::Response);
+                        for q in req.queries() {
+                            resp.add_query(q.clone());
+                        }
+                        let wire = resp.to_vec().unwrap();
+                        let _ = tls.write_all(&(wire.len() as u16).to_be_bytes()).await;
+                        let _ = tls.write_all(&wire).await;
+                        let _ = tls.flush().await;
+                    }
+                });
+            }
+        });
+
+        let q1 = build_dns_query("pool.example", RecordType::A, 0x1001).unwrap();
+        let q2 = build_dns_query("pool.example", RecordType::AAAA, 0x1002).unwrap();
+        let r1 = forward_dot_with_connector(&connector, addr, "dot.local", &q1)
+            .await
+            .unwrap();
+        let r2 = forward_dot_with_connector(&connector, addr, "dot.local", &q2)
+            .await
+            .unwrap();
+        assert_eq!(Message::from_vec(&r1).unwrap().id(), 0x1001);
+        assert_eq!(Message::from_vec(&r2).unwrap().id(), 0x1002);
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+
+        reset_dot_pool();
+        let r3 = forward_dot_with_connector(&connector, addr, "dot.local", &q1)
+            .await
+            .unwrap();
+        assert_eq!(Message::from_vec(&r3).unwrap().id(), 0x1001);
+        assert_eq!(accepted.load(Ordering::Relaxed), 2);
+
+        server.abort();
+        let _ = server.await;
     }
 }

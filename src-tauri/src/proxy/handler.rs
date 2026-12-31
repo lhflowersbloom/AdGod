@@ -22,11 +22,10 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Body, Incoming};
 use hyper::header::{HeaderMap, HeaderValue, CONTENT_TYPE, HOST, LOCATION, REFERER};
 use hyper::{Method, Request, Response, StatusCode};
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -178,7 +177,7 @@ const TLS_FAIL_WINDOW: Duration = Duration::from_secs(300);
 #[derive(Clone)]
 pub struct ProxyContext {
     pub data_dir: PathBuf,
-    pub settings: Arc<RwLock<AppSettings>>,
+    pub settings: Arc<ArcSwap<AppSettings>>,
     pub adblock: AdblockManager,
     pub browsing_security: BrowsingSecurityEngine,
     pub dns: DnsService,
@@ -315,10 +314,7 @@ impl ProxyContext {
     }
 
     pub fn app_filtering_flags(&self, proc_info: &ProcessInfo) -> (bool, bool) {
-        let cfg = match self.settings.read() {
-            Ok(g) => g,
-            Err(_) => return (true, false),
-        };
+        let cfg = self.settings.load();
         if let Some(app) = cfg
             .apps
             .iter()
@@ -390,10 +386,7 @@ impl ProxyContext {
         if self.pinned_bypass_hosts.contains(&lower) {
             return true;
         }
-        let cfg = match self.settings.read() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
+        let cfg = self.settings.load();
         if !cfg.network.https_filtering {
             return true;
         }
@@ -419,10 +412,15 @@ impl ProxyContext {
 
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     if let Some(suffix) = pattern.strip_prefix("*.") {
-        return text == suffix || text.ends_with(&format!(".{suffix}"));
+        return text == suffix
+            || text
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('.'));
     }
     if let Some(prefix) = pattern.strip_suffix(".*") {
-        return text.starts_with(&format!("{prefix}."));
+        return text
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.'));
     }
     text == pattern
 }
@@ -532,7 +530,7 @@ fn estimate_saved_bytes(request_type: &str) -> u64 {
 const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
-    let mut to_remove: HashSet<String> = [
+    const HOP_BY_HOP: &[&str] = &[
         "connection",
         "keep-alive",
         "proxy-authenticate",
@@ -542,20 +540,26 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
         "trailer",
         "transfer-encoding",
         "upgrade",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    ];
 
-    if let Some(conn) = headers.get("connection").and_then(|v| v.to_str().ok()) {
-        for part in conn.split(',') {
-            let name = part.trim().to_ascii_lowercase();
-            if !name.is_empty() {
-                to_remove.insert(name);
+    let mut custom_remove: Vec<String> = Vec::new();
+    for conn_val in headers.get_all("connection") {
+        if let Ok(conn) = conn_val.to_str() {
+            for part in conn.split(',') {
+                let name = part.trim();
+                if !name.is_empty()
+                    && !name.eq_ignore_ascii_case("close")
+                    && !HOP_BY_HOP.iter().any(|h| h.eq_ignore_ascii_case(name))
+                {
+                    custom_remove.push(name.to_ascii_lowercase());
+                }
             }
         }
     }
-    for name in to_remove {
+    for name in HOP_BY_HOP {
+        headers.remove(*name);
+    }
+    for name in custom_remove {
         headers.remove(name.as_str());
     }
 }
@@ -630,7 +634,7 @@ pub async fn handle_http_request(
     let proto_label = scheme.to_ascii_uppercase();
 
     let (filter_traffic, _) = ctx.app_filtering_flags(&proc_info);
-    let cfg_snapshot = ctx.settings.read().map(|g| g.clone()).unwrap_or_default();
+    let cfg_snapshot = ctx.settings.load_full();
     let active = cfg_snapshot.protection_enabled && filter_traffic;
 
     // 1. Browsing Security check
@@ -1129,7 +1133,7 @@ mod tests {
         let dns = DnsService::new(&settings, &tmp, log_bus.clone(), stats_db.clone());
         let ctx = ProxyContext {
             data_dir: tmp.clone(),
-            settings: Arc::new(RwLock::new(settings.clone())),
+            settings: Arc::new(ArcSwap::from_pointee(settings.clone())),
             adblock,
             browsing_security: bs,
             dns: dns.clone(),
@@ -1183,15 +1187,27 @@ mod tests {
 
         let curl = ProcessInfo { exe_name: "CURL.EXE".into(), exe_path: String::new() };
         assert_eq!(ctx.app_filtering_flags(&curl), (true, false));
-        ctx.settings.write().unwrap().network.https_browsers_only = false;
+        ctx.settings.rcu(|cur| {
+            let mut next = cur.as_ref().clone();
+            next.network.https_browsers_only = false;
+            Arc::new(next)
+        });
         assert_eq!(ctx.app_filtering_flags(&curl), (true, false));
         ctx.record_app_seen(&curl, false);
         let mut explicit = ctx.discovered_apps.get("curl.exe").unwrap().value().clone();
         assert!(!explicit.filter_https);
         explicit.filter_https = true;
-        ctx.settings.write().unwrap().apps.push(explicit);
+        ctx.settings.rcu(|cur| {
+            let mut next = cur.as_ref().clone();
+            next.apps.push(explicit.clone());
+            Arc::new(next)
+        });
         assert_eq!(ctx.app_filtering_flags(&curl), (true, true));
-        ctx.settings.write().unwrap().network.https_browsers_only = true;
+        ctx.settings.rcu(|cur| {
+            let mut next = cur.as_ref().clone();
+            next.network.https_browsers_only = true;
+            Arc::new(next)
+        });
 
         // LAN, routers, banks, payment & system domains excluded
         assert!(ctx.should_exclude_https("192.168.1.1"));
@@ -1320,7 +1336,7 @@ mod tests {
         let dns = DnsService::new(&settings, &tmp, log_bus.clone(), stats_db.clone());
         let ctx = ProxyContext {
             data_dir: tmp.clone(),
-            settings: Arc::new(RwLock::new(settings)),
+            settings: Arc::new(ArcSwap::from_pointee(settings)),
             adblock,
             browsing_security: bs,
             dns: dns.clone(),
@@ -1392,5 +1408,32 @@ mod tests {
         assert!(ctx.discovered_apps.contains_key("newest.exe"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wildcard_match_and_strip_hop_by_hop_handle_boundaries() {
+        assert!(wildcard_match("*.example.com", "example.com"));
+        assert!(wildcard_match("*.example.com", "a.b.example.com"));
+        assert!(!wildcard_match("*.example.com", "notexample.com"));
+        assert!(wildcard_match("ocsp.*", "ocsp.digicert.com"));
+        assert!(!wildcard_match("ocsp.*", "ocspdigicert.com"));
+        assert!(wildcard_match("exact.test", "exact.test"));
+        assert!(!wildcard_match("exact.test", "sub.exact.test"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("connection", HeaderValue::from_static("keep-alive, X-Custom-Hop, close"));
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        headers.insert("x-custom-hop", HeaderValue::from_static("secret"));
+        headers.insert("proxy-authorization", HeaderValue::from_static("basic abc"));
+        headers.insert("content-type", HeaderValue::from_static("text/plain"));
+        strip_hop_by_hop(&mut headers);
+        assert!(headers.get("connection").is_none());
+        assert!(headers.get("keep-alive").is_none());
+        assert!(headers.get("x-custom-hop").is_none());
+        assert!(headers.get("proxy-authorization").is_none());
+        assert_eq!(
+            headers.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("text/plain")
+        );
     }
 }

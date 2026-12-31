@@ -888,7 +888,7 @@ mod tests {
     use crate::telemetry::log_bus::LogBus;
     use crate::telemetry::sqlite::StatsDb;
     use dashmap::{DashMap, DashSet};
-    use std::sync::{atomic::AtomicBool, RwLock};
+    use std::sync::atomic::AtomicBool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -902,7 +902,7 @@ mod tests {
         let dns = DnsService::new(&settings, &tmp, log_bus.clone(), stats_db.clone());
         let ca = CertificateAuthority::load_or_create(&tmp).unwrap();
         let upstream_direct = ProxyContext::build_direct_client(dns.clone());
-        let settings_arc = Arc::new(RwLock::new(settings));
+        let settings_arc = Arc::new(arc_swap::ArcSwap::from_pointee(settings));
         let proxy_ctx = ProxyContext {
             data_dir: tmp.clone(),
             settings: settings_arc.clone(),
@@ -930,6 +930,7 @@ mod tests {
             proxy_ctx,
             bridge: BridgeServer::new(),
             connected_extensions: Arc::new(DashMap::new()),
+            filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             log_bus,
             stats_db,
         };

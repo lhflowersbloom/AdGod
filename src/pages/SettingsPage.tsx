@@ -216,6 +216,44 @@ export function SettingsPage({
               ariaLabel={dict.settings.startMinimized}
             />
           </div>
+
+          <div className="card-row">
+            <div>
+              <div className="row-title">{dict.settings.autoUpdateFilters}</div>
+              <div className="row-desc">{dict.settings.autoUpdateFiltersDesc}</div>
+            </div>
+            <div className="segmented">
+              {[0, 6, 12, 24, 48].map((hours) => (
+                <button
+                  key={hours}
+                  type="button"
+                  className={settings.general.autoUpdateFiltersHours === hours ? "active" : ""}
+                  onClick={() => patchGeneral({ autoUpdateFiltersHours: hours })}
+                >
+                  {hours === 0
+                    ? dict.settings.autoUpdateOff
+                    : dict.settings.autoUpdateHours.replace("{n}", String(hours))}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="card-row">
+            <div>
+              <div className="row-title">{dict.settings.lowMemoryMode}</div>
+              <div className="row-desc">{dict.settings.lowMemoryModeDesc}</div>
+            </div>
+            <FluentToggle
+              checked={Boolean(settings.adBlocker.lowMemoryMode)}
+              onChange={(v) =>
+                onSaveSettings({
+                  ...settings,
+                  adBlocker: { ...settings.adBlocker, lowMemoryMode: v },
+                })
+              }
+              ariaLabel={dict.settings.lowMemoryMode}
+            />
+          </div>
         </div>
       )}
 

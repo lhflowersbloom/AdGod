@@ -47,6 +47,7 @@ export interface UserRuleEntry {
 
 export interface AdBlockerSettings {
   enabled: boolean;
+  lowMemoryMode?: boolean;
   subscriptions: FilterSubscription[];
   userRules: UserRuleEntry[];
   allowlist: string[];

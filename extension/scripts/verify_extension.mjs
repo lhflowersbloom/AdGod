@@ -368,3 +368,56 @@ assert.deepEqual(
 );
 
 console.log("✅ scriptlets unit assertions PASSED!");
+
+// Shared cosmeticIndex unit assertions
+const bundledCosmeticIndex = await esbuild({
+  entryPoints: [path.join(extDir, "src/shared/cosmeticIndex.ts")],
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  write: false,
+});
+const cosmeticIndexUrl = `data:text/javascript;base64,${Buffer.from(bundledCosmeticIndex.outputFiles[0].text).toString("base64")}`;
+const cosmeticIndex = await import(cosmeticIndexUrl);
+
+const sampleTexts = [
+  "##.global-ad",
+  "~clean.example.com##.global-excepted",
+  "example.com,~news.example.com##.promo",
+  "sub.example.com#@#.promo",
+  "example.com##+js(set-constant, adFlag, false)",
+  "example.com##+js(set, count, 1)",
+  "sub.example.com#@#+js(set-constant, adFlag, false)",
+  "muted.example.com#@#+js()",
+  ...Array.from({ length: 10000 }, (_, i) => `site-${i}.example.test##.ad-${i}`),
+];
+const builtIndex = cosmeticIndex.buildCosmeticIndexFromTexts(sampleTexts);
+
+const mainHit = cosmeticIndex.lookupHostInCosmeticIndex(builtIndex, "www.example.com");
+assert.ok(mainHit.selectors.includes(".global-ad"));
+assert.ok(mainHit.selectors.includes(".global-excepted"));
+assert.ok(mainHit.selectors.includes(".promo"));
+assert.deepEqual(mainHit.scriptlets, [
+  { name: "set-constant", args: ["adFlag", "false"] },
+  { name: "set-constant", args: ["count", "1"] },
+]);
+
+const newsHit = cosmeticIndex.lookupHostInCosmeticIndex(builtIndex, "news.example.com");
+assert.ok(!newsHit.selectors.includes(".promo"));
+
+const subHit = cosmeticIndex.lookupHostInCosmeticIndex(builtIndex, "sub.example.com");
+assert.ok(!subHit.selectors.includes(".promo"));
+assert.deepEqual(subHit.scriptlets, [{ name: "set-constant", args: ["count", "1"] }]);
+assert.equal(subHit.scriptletExceptionRules.length, 1);
+
+const mutedHit = cosmeticIndex.lookupHostInCosmeticIndex(builtIndex, "muted.example.com");
+assert.deepEqual(mutedHit.scriptlets, []);
+
+const cleanHit = cosmeticIndex.lookupHostInCosmeticIndex(builtIndex, "clean.example.com");
+assert.ok(!cleanHit.selectors.includes(".global-excepted"));
+
+const deepHit = cosmeticIndex.lookupHostInCosmeticIndex(builtIndex, "a.site-9999.example.test");
+assert.ok(deepHit.selectors.includes(".ad-9999"));
+assert.ok(!deepHit.selectors.includes(".ad-1"));
+
+console.log("✅ cosmeticIndex unit assertions PASSED!");

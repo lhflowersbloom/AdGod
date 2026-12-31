@@ -10,17 +10,18 @@ use crate::proxy::handler::ProxyContext;
 use crate::proxy::mitm::ProxyServer;
 use crate::telemetry::log_bus::LogBus;
 use crate::telemetry::sqlite::StatsDb;
+use arc_swap::ArcSwap;
 use chrono::Utc;
 use dashmap::{DashMap, DashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tauri::Emitter;
 
 #[derive(Clone)]
 pub struct AppState {
     pub data_dir: PathBuf,
-    pub settings: Arc<RwLock<AppSettings>>,
+    pub settings: Arc<ArcSwap<AppSettings>>,
     pub adblock: AdblockManager,
     pub engine_loading: Arc<AtomicBool>,
     pub browsing_security: BrowsingSecurityEngine,
@@ -30,6 +31,7 @@ pub struct AppState {
     pub proxy_ctx: ProxyContext,
     pub bridge: BridgeServer,
     pub connected_extensions: Arc<DashMap<String, ConnectedExtensionInfo>>,
+    pub filter_update_lock: Arc<tokio::sync::Mutex<()>>,
     pub log_bus: LogBus,
     pub stats_db: StatsDb,
 }
@@ -82,12 +84,10 @@ impl AppState {
             ProxyContext::build_proxied_client(&settings),
         ));
 
-        let settings_arc = Arc::new(RwLock::new(settings));
+        let settings_arc = Arc::new(ArcSwap::from_pointee(settings));
         let discovered_apps = Arc::new(DashMap::new());
-        if let Ok(guard) = settings_arc.read() {
-            for app in &guard.apps {
-                discovered_apps.insert(app.exe_name.to_ascii_lowercase(), app.clone());
-            }
+        for app in &settings_arc.load().apps {
+            discovered_apps.insert(app.exe_name.to_ascii_lowercase(), app.clone());
         }
 
         let pinned_bypass_hosts = Arc::new(DashSet::new());
@@ -136,6 +136,7 @@ impl AppState {
             proxy_ctx,
             bridge,
             connected_extensions,
+            filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             log_bus,
             stats_db,
         })
@@ -144,23 +145,22 @@ impl AppState {
     /// Update the auto-detected upstream proxy in memory & rebuild HTTP client ONLY when it changes.
     pub fn update_detected_proxy_runtime(&self, next: Option<String>) -> bool {
         let mut changed = false;
-        let updated_cfg = if let Ok(mut guard) = self.settings.write() {
-            if !guard.outbound_proxy.auto_chain || !guard.outbound_proxy.manual_proxy.trim().is_empty() {
-                return false;
+        let updated_cfg = self.settings.rcu(|current| {
+            changed = false;
+            if !current.outbound_proxy.auto_chain
+                || !current.outbound_proxy.manual_proxy.trim().is_empty()
+                || current.outbound_proxy.auto_detected_proxy == next
+            {
+                return Arc::clone(current);
             }
-            if guard.outbound_proxy.auto_detected_proxy != next {
-                guard.outbound_proxy.auto_detected_proxy = next;
-                changed = true;
-            }
-            Some(guard.clone())
-        } else {
-            None
-        };
+            let mut next_cfg = current.as_ref().clone();
+            next_cfg.outbound_proxy.auto_detected_proxy = next.clone();
+            changed = true;
+            Arc::new(next_cfg)
+        });
         if changed {
-            if let Some(cfg) = updated_cfg {
-                self.proxy_ctx.rebuild_upstream_proxy(&cfg);
-                self.dns.update_settings_only(&cfg);
-            }
+            self.proxy_ctx.rebuild_upstream_proxy(&updated_cfg);
+            self.dns.update_settings_only(&updated_cfg);
         }
         changed
     }
@@ -251,7 +251,7 @@ impl AppState {
     }
 
     pub fn snapshot_settings(&self) -> AppSettings {
-        self.settings.read().map(|g| g.clone()).unwrap_or_default()
+        self.settings.load().as_ref().clone()
     }
 
     pub fn is_engine_loading(&self) -> bool {
@@ -312,9 +312,7 @@ impl AppState {
     /// Persist settings & update live runtime flags WITHOUT recompiling Adblock or DNS rule lists.
     pub fn save_light(&self, next: AppSettings, rebuild_proxy: bool) -> Result<AppSettings, String> {
         save_settings(&self.data_dir, &next).map_err(|e| format!("保存配置失败: {e}"))?;
-        if let Ok(mut guard) = self.settings.write() {
-            *guard = next.clone();
-        }
+        self.settings.store(Arc::new(next.clone()));
         self.dns.update_settings_only(&next);
         if rebuild_proxy {
             self.proxy_ctx.rebuild_upstream_proxy(&next);
@@ -324,7 +322,8 @@ impl AppState {
 
     pub fn save_and_sync(&self, next: AppSettings) -> Result<AppSettings, String> {
         let prev = self.snapshot_settings();
-        let adblock_rules_changed = prev.ad_blocker.subscriptions.iter().map(|s| (
+        let adblock_rules_changed = prev.ad_blocker.low_memory_mode != next.ad_blocker.low_memory_mode
+            || prev.ad_blocker.subscriptions.iter().map(|s| (
             &s.id, &s.name, &s.category, s.enabled, s.builtin, &s.url,
         )).collect::<Vec<_>>()
             != next.ad_blocker.subscriptions.iter().map(|s| (
@@ -337,9 +336,7 @@ impl AppState {
             || prev.dns.dns_user_rules != next.dns.dns_user_rules;
 
         save_settings(&self.data_dir, &next).map_err(|e| format!("保存配置失败: {e}"))?;
-        if let Ok(mut guard) = self.settings.write() {
-            *guard = next.clone();
-        }
+        self.settings.store(Arc::new(next.clone()));
         if adblock_rules_changed {
             self.adblock.reload(&next, &self.data_dir);
         } else if prev.ad_blocker.allowlist != next.ad_blocker.allowlist
@@ -465,7 +462,7 @@ mod tests {
         let dns = DnsService::new(&settings, &tmp, log_bus.clone(), stats_db.clone());
         let ca = CertificateAuthority::load_or_create(&tmp).unwrap();
         let upstream_direct = ProxyContext::build_direct_client(dns.clone());
-        let settings_arc = Arc::new(RwLock::new(settings.clone()));
+        let settings_arc = Arc::new(ArcSwap::from_pointee(settings.clone()));
         let proxy_ctx = ProxyContext {
             data_dir: tmp.clone(),
             settings: settings_arc.clone(),
@@ -493,6 +490,7 @@ mod tests {
             proxy_ctx,
             bridge: BridgeServer::new(),
             connected_extensions: Arc::new(DashMap::new()),
+            filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             log_bus,
             stats_db,
         };

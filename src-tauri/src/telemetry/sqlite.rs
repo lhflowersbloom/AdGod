@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const STATS_BATCH_SIZE: usize = 256;
@@ -104,17 +104,60 @@ struct StatsDbMetrics {
     data_version: AtomicU64,
 }
 
+#[derive(Default)]
+struct WriterWakeState {
+    flush_requested: bool,
+    shutdown: bool,
+}
+
+struct StatsDbCore {
+    conn: Mutex<Connection>,
+    pending: Mutex<Vec<PendingStat>>,
+    flush_lock: Mutex<()>,
+    next_retry_at: Mutex<Option<std::time::Instant>>,
+    retry_delay: Mutex<Duration>,
+    metrics: StatsDbMetrics,
+    wake_state: Mutex<WriterWakeState>,
+    wake_cv: Condvar,
+}
+
+struct StatsDbLifecycle {
+    core: Arc<StatsDbCore>,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for StatsDbLifecycle {
+    fn drop(&mut self) {
+        {
+            let mut wake = self
+                .core
+                .wake_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            wake.shutdown = true;
+            self.core.wake_cv.notify_all();
+        }
+        if let Some(handle) = self
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct StatsDb {
-    conn: Arc<Mutex<Connection>>,
-    pending: Arc<Mutex<Vec<PendingStat>>>,
-    flush_lock: Arc<Mutex<()>>,
-    next_retry_at: Arc<Mutex<Option<std::time::Instant>>>,
-    retry_delay: Arc<Mutex<Duration>>,
-    metrics: Arc<StatsDbMetrics>,
+    lifecycle: Arc<StatsDbLifecycle>,
 }
 
 impl StatsDb {
+    fn core(&self) -> &StatsDbCore {
+        &self.lifecycle.core
+    }
+
     pub fn open(path: &Path) -> Result<Self, rusqlite::Error> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -158,17 +201,108 @@ impl StatsDb {
                  PRIMARY KEY (bucket_hour, domain)
              );",
         )?;
+        let core = Arc::new(StatsDbCore {
+            conn: Mutex::new(conn),
+            pending: Mutex::new(Vec::with_capacity(STATS_BATCH_SIZE)),
+            flush_lock: Mutex::new(()),
+            next_retry_at: Mutex::new(None),
+            retry_delay: Mutex::new(Duration::from_secs(1)),
+            metrics: StatsDbMetrics::default(),
+            wake_state: Mutex::new(WriterWakeState::default()),
+            wake_cv: Condvar::new(),
+        });
+        let writer_core = core.clone();
+        let writer_handle = std::thread::Builder::new()
+            .name("adgod-stats-writer".into())
+            .spawn(move || loop {
+                let mut wake = writer_core
+                    .wake_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while !wake.flush_requested && !wake.shutdown {
+                    wake = writer_core
+                        .wake_cv
+                        .wait(wake)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                if wake.shutdown {
+                    break;
+                }
+                wake.flush_requested = false;
+                drop(wake);
+                writer_core.flush_pending_with_policy(false);
+            })
+            .ok();
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            pending: Arc::new(Mutex::new(Vec::with_capacity(STATS_BATCH_SIZE))),
-            flush_lock: Arc::new(Mutex::new(())),
-            next_retry_at: Arc::new(Mutex::new(None)),
-            retry_delay: Arc::new(Mutex::new(Duration::from_secs(1))),
-            metrics: Arc::new(StatsDbMetrics::default()),
+            lifecycle: Arc::new(StatsDbLifecycle {
+                core,
+                writer: Mutex::new(writer_handle),
+            }),
         })
     }
 
     pub fn metrics(&self) -> serde_json::Value {
+        self.core().metrics()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.core().revision()
+    }
+
+    pub fn data_version(&self) -> u64 {
+        self.core().data_version()
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "preserve the existing borrowed statistics API")]
+    pub fn record(
+        &self,
+        kind: StatKind,
+        company: &str,
+        category: &str,
+        app_name: &str,
+        app_path: &str,
+        domain: &str,
+        bytes_saved: u64,
+    ) {
+        self.core()
+            .record(kind, company, category, app_name, app_path, domain, bytes_saved);
+    }
+
+    pub fn trigger_flush(&self) {
+        self.core().trigger_flush();
+    }
+
+    pub fn flush_pending(&self) {
+        self.core().flush_pending_with_policy(false);
+    }
+
+    pub fn flush_pending_force(&self) {
+        self.core().flush_pending_with_policy(true);
+    }
+
+    pub fn compact_history(&self) -> rusqlite::Result<()> {
+        self.core().compact_at(Utc::now().timestamp() / 3600)
+    }
+
+    pub fn query_bundle(&self, range: &str) -> StatisticsBundle {
+        self.core().query_bundle(range)
+    }
+
+    pub fn clear(&self) {
+        self.core().clear();
+    }
+}
+
+impl StatsDbCore {
+    fn trigger_flush(&self) {
+        let mut wake = self.wake_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !wake.flush_requested {
+            wake.flush_requested = true;
+            self.wake_cv.notify_one();
+        }
+    }
+
+    fn metrics(&self) -> serde_json::Value {
         serde_json::json!({
             "pendingLen": self.metrics.pending_len.load(Ordering::Relaxed),
             "pendingHighWater": self.metrics.pending_high_water.load(Ordering::Relaxed),
@@ -226,16 +360,8 @@ impl StatsDb {
             return;
         };
         if should_flush {
-            self.flush_pending();
+            self.trigger_flush();
         }
-    }
-
-    pub fn flush_pending(&self) {
-        self.flush_pending_with_policy(false);
-    }
-
-    pub fn flush_pending_force(&self) {
-        self.flush_pending_with_policy(true);
     }
 
     fn flush_pending_with_policy(&self, force: bool) {
@@ -394,10 +520,6 @@ impl StatsDb {
     }
 
     // Bucket 0 contributes to all-time totals and rankings, never to the timeline.
-    pub fn compact_history(&self) -> rusqlite::Result<()> {
-        self.compact_at(Utc::now().timestamp() / 3600)
-    }
-
     fn compact_at(&self, now_hour: i64) -> rusqlite::Result<()> {
         let cutoff = now_hour - RETENTION_HOURS + 1;
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -468,7 +590,7 @@ impl StatsDb {
     }
 
     pub fn query_bundle(&self, range: &str) -> StatisticsBundle {
-        self.flush_pending();
+        self.flush_pending_with_policy(false);
         let now_hour = Utc::now().timestamp() / 3600;
         let min_hour = match range {
             "24h" => now_hour - 23,
@@ -630,9 +752,9 @@ mod tests {
     #[test]
     fn empty_maintenance_and_exact_retention_boundary() {
         let db = StatsDb::open(Path::new(":memory:")).unwrap();
-        db.compact_at(1000).unwrap();
+        db.core().compact_at(1000).unwrap();
         let hours = || {
-            let conn = db.conn.lock().unwrap();
+            let conn = db.core().conn.lock().unwrap();
             let mut stmt = conn.prepare("SELECT bucket_hour FROM hourly_stats ORDER BY bucket_hour").unwrap();
             let rows = stmt.query_map([], |row| row.get::<_, i64>(0)).unwrap();
             rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
@@ -640,11 +762,11 @@ mod tests {
         assert!(hours().is_empty());
         for hour in [280, 281] {
             db.record(StatKind::Allowed, "c", "d", "a", "p", "example.test", 0);
-            db.pending.lock().unwrap().last_mut().unwrap().bucket_hour = hour;
+            db.core().pending.lock().unwrap().last_mut().unwrap().bucket_hour = hour;
         }
         db.flush_pending();
-        db.compact_at(1000).unwrap();
-        db.compact_at(1000).unwrap();
+        db.core().compact_at(1000).unwrap();
+        db.core().compact_at(1000).unwrap();
         assert_eq!(hours(), [0, 281]);
         let overview = db.query_bundle("all").overview;
         assert_eq!(overview.total_requests, 2);
@@ -660,12 +782,12 @@ mod tests {
             (281, StatKind::Allowed, 20),
         ] {
             db.record(kind, "c", "d", "a", "p", "example.test", bytes);
-            db.pending.lock().unwrap().last_mut().unwrap().bucket_hour = hour;
+            db.core().pending.lock().unwrap().last_mut().unwrap().bucket_hour = hour;
         }
         db.flush_pending();
 
         let snapshot = || -> [Vec<(i64, i64, i64, i64)>; 4] {
-            let conn = db.conn.lock().unwrap();
+            let conn = db.core().conn.lock().unwrap();
             let read = |sql: &str| -> Vec<(i64, i64, i64, i64)> {
                 let mut stmt = conn.prepare(sql).unwrap();
                 stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -685,7 +807,8 @@ mod tests {
         assert_eq!(snapshot(), before);
         let version_before = db.data_version();
 
-        db.conn
+        db.core()
+            .conn
             .lock()
             .unwrap()
             .execute_batch(
@@ -693,38 +816,39 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'test delete failure'); END;",
             )
             .unwrap();
-        assert!(db.compact_at(1000).is_err());
+        assert!(db.core().compact_at(1000).is_err());
         assert_eq!(snapshot(), before);
         assert_eq!(db.data_version(), version_before);
 
-        db.conn
+        db.core()
+            .conn
             .lock()
             .unwrap()
             .execute_batch("DROP TRIGGER fail_domain_delete")
             .unwrap();
-        db.compact_at(1000).unwrap();
+        db.core().compact_at(1000).unwrap();
         let after = std::array::from_fn(|_| vec![(0, 1, 1, 10), (281, 1, 0, 20)]);
         assert_eq!(snapshot(), after);
         assert_eq!(db.data_version(), version_before + 1);
 
-        db.compact_at(1000).unwrap();
+        db.core().compact_at(1000).unwrap();
         assert_eq!(snapshot(), after);
     }
 
     #[test]
     fn failed_batch_rolls_back_and_shutdown_retries_during_backoff() {
         let db = StatsDb::open(Path::new(":memory:")).unwrap();
-        db.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_domain BEFORE INSERT ON domain_stats BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+        db.core().conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_domain BEFORE INSERT ON domain_stats BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
         db.record(StatKind::AdBlocked, "c", "d", "a", "p", "example.test", 42);
         db.flush_pending();
-        assert!(db.next_retry_at.lock().unwrap().is_some());
-        assert_eq!(db.pending.lock().unwrap().len(), 1);
-        db.conn.lock().unwrap().execute_batch("DROP TRIGGER fail_domain").unwrap();
-        *db.next_retry_at.lock().unwrap() = Some(std::time::Instant::now() + Duration::from_secs(30));
+        assert!(db.core().next_retry_at.lock().unwrap().is_some());
+        assert_eq!(db.core().pending.lock().unwrap().len(), 1);
+        db.core().conn.lock().unwrap().execute_batch("DROP TRIGGER fail_domain").unwrap();
+        *db.core().next_retry_at.lock().unwrap() = Some(std::time::Instant::now() + Duration::from_secs(30));
         assert_eq!(db.query_bundle("all").overview.total_requests, 0);
         db.flush_pending_force();
-        assert!(db.next_retry_at.lock().unwrap().is_none());
-        assert!(db.pending.lock().unwrap().is_empty());
+        assert!(db.core().next_retry_at.lock().unwrap().is_none());
+        assert!(db.core().pending.lock().unwrap().is_empty());
         let b = db.query_bundle("all");
         assert_eq!(b.overview.total_requests, 1);
         assert_eq!(b.apps[0].bytes_saved, 42);
@@ -736,34 +860,34 @@ mod tests {
     fn retry_backoff_caps_and_requeue_preserves_oldest_records() {
         let db = StatsDb::open(Path::new(":memory:")).unwrap();
         for seconds in [2, 4, 8, 16, 30, 30] {
-            db.schedule_retry();
-            assert_eq!(*db.retry_delay.lock().unwrap(), Duration::from_secs(seconds));
+            db.core().schedule_retry();
+            assert_eq!(*db.core().retry_delay.lock().unwrap(), Duration::from_secs(seconds));
         }
         db.record(StatKind::Allowed, "c", "d", "a", "p", "old.test", 0);
-        let batch = std::mem::take(&mut *db.pending.lock().unwrap());
+        let batch = std::mem::take(&mut *db.core().pending.lock().unwrap());
         for _ in 0..=MAX_PENDING_STATS {
             db.record(StatKind::Allowed, "c", "d", "a", "p", "new.test", 0);
         }
-        assert_eq!(db.pending.lock().unwrap().len(), MAX_PENDING_STATS);
-        db.requeue(batch);
+        assert_eq!(db.core().pending.lock().unwrap().len(), MAX_PENDING_STATS);
+        db.core().requeue(batch);
         {
-            let pending = db.pending.lock().unwrap();
+            let pending = db.core().pending.lock().unwrap();
             assert_eq!(pending.len(), MAX_PENDING_STATS);
             assert_eq!(pending[0].domain, "old.test");
         }
         db.clear();
-        assert!(db.pending.lock().unwrap().is_empty());
-        assert!(db.next_retry_at.lock().unwrap().is_none());
-        assert_eq!(*db.retry_delay.lock().unwrap(), Duration::from_secs(1));
+        assert!(db.core().pending.lock().unwrap().is_empty());
+        assert!(db.core().next_retry_at.lock().unwrap().is_none());
+        assert_eq!(*db.core().retry_delay.lock().unwrap(), Duration::from_secs(1));
     }
 
     #[test]
     fn metrics_track_pending_and_requeue_overflow() {
         let db = StatsDb::open(Path::new(":memory:")).unwrap();
-        *db.next_retry_at.lock().unwrap() = Some(std::time::Instant::now() + Duration::from_secs(60));
+        *db.core().next_retry_at.lock().unwrap() = Some(std::time::Instant::now() + Duration::from_secs(60));
         db.record(StatKind::Allowed, "c", "d", "a", "p", "old1.test", 0);
         db.record(StatKind::Allowed, "c", "d", "a", "p", "old2.test", 0);
-        let batch = std::mem::take(&mut *db.pending.lock().unwrap());
+        let batch = std::mem::take(&mut *db.core().pending.lock().unwrap());
         for _ in 0..(MAX_PENDING_STATS + 3) {
             db.record(StatKind::Allowed, "c", "d", "a", "p", "new.test", 0);
         }
@@ -775,9 +899,9 @@ mod tests {
         assert_eq!(before["flushCommits"].as_u64(), Some(0));
         assert_eq!(before["flushFailures"].as_u64(), Some(0));
 
-        db.requeue(batch);
+        db.core().requeue(batch);
         {
-            let pending = db.pending.lock().unwrap();
+            let pending = db.core().pending.lock().unwrap();
             assert_eq!(pending.len(), MAX_PENDING_STATS);
             assert_eq!(pending[0].domain, "old1.test");
             assert_eq!(pending[1].domain, "old2.test");
@@ -798,7 +922,7 @@ mod tests {
     #[test]
     fn metrics_track_flush_rollback_and_commit() {
         let db = StatsDb::open(Path::new(":memory:")).unwrap();
-        db.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_domain BEFORE INSERT ON domain_stats BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+        db.core().conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_domain BEFORE INSERT ON domain_stats BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
         db.record(StatKind::AdBlocked, "c", "d", "a", "p", "example.test", 42);
         db.flush_pending();
 
@@ -812,7 +936,7 @@ mod tests {
         assert_eq!(db.query_bundle("all").overview.total_requests, 0);
         assert_eq!(db.metrics()["flushFailures"].as_u64(), Some(1));
 
-        db.conn.lock().unwrap().execute_batch("DROP TRIGGER fail_domain").unwrap();
+        db.core().conn.lock().unwrap().execute_batch("DROP TRIGGER fail_domain").unwrap();
         db.flush_pending_force();
 
         let committed = db.metrics();
@@ -832,7 +956,7 @@ mod tests {
         let now = Utc::now().timestamp() / 3600;
         for hour in [now-800, now-721, now] {
             db.record(StatKind::DnsBlocked, "c", "d", "a", "p", "example.test", 42);
-            db.pending.lock().unwrap()[0].bucket_hour = hour;
+            db.core().pending.lock().unwrap()[0].bucket_hour = hour;
             db.flush_pending();
             db.compact_history().unwrap();
         }
@@ -844,7 +968,7 @@ mod tests {
             assert_eq!(b.apps[0].total_requests, n);
             assert_eq!(b.domains[0].bytes_saved, 42*n);
         }
-        let rows: i64 = db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM domain_stats", [], |r| r.get(0)).unwrap();
+        let rows: i64 = db.core().conn.lock().unwrap().query_row("SELECT COUNT(*) FROM domain_stats", [], |r| r.get(0)).unwrap();
         assert_eq!(rows,2);
     }
 
@@ -990,6 +1114,45 @@ mod tests {
             .unwrap();
         assert_eq!((d_tot, d_blk, d_bytes), (50, 40, 10_000));
 
+        drop(conn);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn background_writer_flushes_at_batch_threshold_and_joins_cleanly_on_drop() {
+        let (db, path) = test_db();
+        for _ in 0..STATS_BATCH_SIZE {
+            db.record(
+                StatKind::AdBlocked,
+                "Acme",
+                "Ads",
+                "app.exe",
+                "",
+                "ads.acme.test",
+                64,
+            );
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while db.metrics()["flushCommits"].as_u64().unwrap_or(0) < 1
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            db.metrics()["flushCommits"].as_u64().unwrap_or(0) >= 1,
+            "background writer did not commit batch in time: {:?}",
+            db.metrics()
+        );
+        let conn = Connection::open(&path).unwrap();
+        let total: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(total_requests), 0) FROM hourly_stats",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, STATS_BATCH_SIZE as i64);
         drop(conn);
         drop(db);
         std::fs::remove_file(path).unwrap();

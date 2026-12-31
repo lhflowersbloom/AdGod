@@ -1,11 +1,14 @@
-use crate::config::models::FilterSubscription;
+use crate::config::models::{AppSettings, FilterSubscription};
 use crate::engine::adblock_engine::AdblockManager;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use futures_util::stream::{self, StreamExt};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 use url::Url;
+
+pub const MAX_REMOTE_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
 fn build_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
@@ -96,21 +99,53 @@ async fn validate_download_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+pub fn write_file_atomically(target: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let temp_path = target.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&temp_path, content).map_err(|e| e.to_string())?;
+    if let Err(e) = replace_subscription_file(&temp_path, target) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+async fn read_bounded_utf8(mut resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > max_bytes as u64)
+    {
+        return Err("远程内容超过 16 MB 限制".into());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取响应失败: {e}"))?
+    {
+        if chunk.len() > max_bytes - buf.len() {
+            return Err("远程内容超过 16 MB 限制".into());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("规则内容不是有效 UTF-8: {e}"))
+}
+
 async fn get_text_with_fallback(url: &str, proxy_url: Option<&str>) -> Result<String, String> {
     let url = validate_download_url(url).await?;
     if let Some(p) = proxy_url {
         if let Ok(client) = build_client(Some(p)) {
             match client.get(url.clone()).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| format!("读取响应失败: {e}"))?;
-                    if bytes.len() > 16 * 1024 * 1024 {
-                        return Err("远程内容超过 16 MB 限制".into());
-                    }
-                    return String::from_utf8(bytes.to_vec())
-                        .map_err(|e| format!("规则内容不是有效 UTF-8: {e}"));
+                    return read_bounded_utf8(resp, MAX_REMOTE_TEXT_BYTES).await;
                 }
                 Ok(resp) if resp.status().is_redirection() => {
                     return Err("禁止自动跟随远程下载重定向，请使用最终 HTTPS 地址".into());
@@ -134,14 +169,43 @@ async fn get_text_with_fallback(url: &str, proxy_url: Option<&str>) -> Result<St
     if !resp.status().is_success() {
         return Err(format!("HTTP 状态异常: {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取响应失败: {e}"))?;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err("远程内容超过 16 MB 限制".into());
+    read_bounded_utf8(resp, MAX_REMOTE_TEXT_BYTES).await
+}
+
+pub fn is_timestamp_due(
+    last_updated: Option<&str>,
+    interval: chrono::Duration,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(raw) = last_updated else {
+        return true;
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(raw.trim()) else {
+        return true;
+    };
+    now.signed_duration_since(parsed.with_timezone(&Utc)) >= interval
+}
+
+pub fn is_auto_update_due(settings: &AppSettings, now: DateTime<Utc>) -> bool {
+    if !settings.protection_enabled || settings.general.auto_update_filters_hours == 0 {
+        return false;
     }
-    String::from_utf8(bytes.to_vec()).map_err(|e| format!("规则内容不是有效 UTF-8: {e}"))
+    let interval = chrono::Duration::hours(settings.general.auto_update_filters_hours as i64);
+    let sub_due = settings.ad_blocker.subscriptions.iter().any(|sub| {
+        sub.enabled
+            && !sub.builtin
+            && !sub.url.starts_with("builtin://")
+            && is_timestamp_due(sub.last_updated.as_deref(), interval, now)
+    });
+    if sub_due {
+        return true;
+    }
+    settings.browsing_security.enabled
+        && settings
+            .browsing_security
+            .threat_list_url
+            .starts_with("https://")
+        && is_timestamp_due(settings.browsing_security.last_updated.as_deref(), interval, now)
 }
 
 pub async fn download_subscription(
@@ -163,13 +227,9 @@ pub async fn download_subscription(
             sub.last_error = Some(msg.clone());
         })?;
     let count = AdblockManager::count_rules(&body);
-    let target_dir = data_dir.join("filters");
-    fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
-    let path = target_dir.join(format!("{}.txt", sub.id));
-    let temp_path = target_dir.join(format!(".{}.{}.tmp", sub.id, uuid::Uuid::new_v4()));
-    fs::write(&temp_path, &body).map_err(|e| e.to_string())?;
-    if let Err(e) = replace_subscription_file(&temp_path, &path) {
-        let _ = fs::remove_file(&temp_path);
+    let path = data_dir.join("filters").join(format!("{}.txt", sub.id));
+    if let Err(e) = write_file_atomically(&path, &body) {
+        sub.last_error = Some(e.clone());
         return Err(e);
     }
 
@@ -177,6 +237,30 @@ pub async fn download_subscription(
     sub.last_updated = Some(Utc::now().to_rfc3339());
     sub.last_error = None;
     Ok(count)
+}
+
+pub async fn download_subscriptions_concurrent(
+    subs: Vec<FilterSubscription>,
+    data_dir: &Path,
+    proxy_url: Option<&str>,
+    max_concurrency: usize,
+) -> Vec<(FilterSubscription, bool)> {
+    let dir = data_dir.to_path_buf();
+    let proxy = proxy_url.map(str::to_owned);
+    stream::iter(subs)
+        .map(move |mut sub| {
+            let dir = dir.clone();
+            let proxy = proxy.clone();
+            async move {
+                let ok = download_subscription(&mut sub, &dir, proxy.as_deref())
+                    .await
+                    .is_ok();
+                (sub, ok)
+            }
+        })
+        .buffer_unordered(max_concurrency.max(1))
+        .collect()
+        .await
 }
 
 pub async fn download_text_direct(url: &str, proxy_url: Option<&str>) -> Result<String, String> {
@@ -211,5 +295,137 @@ mod tests {
         assert!(replace_subscription_file(&missing, &target).is_err());
         assert_eq!(fs::read_to_string(target).unwrap(), "known-good rules");
         let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn write_file_atomically_creates_parent_and_replaces() {
+        let tmp = std::env::temp_dir().join(format!("adgod_atomic_{}", uuid::Uuid::new_v4()));
+        let target = tmp.join("nested").join("filters").join("threats.txt");
+        write_file_atomically(&target, "first.example\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "first.example\n");
+
+        write_file_atomically(&target, "second.example\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "second.example\n");
+        let leftovers: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn is_auto_update_due_respects_interval_and_protection_flags() {
+        use crate::config::models::FilterCategory;
+        let now = Utc::now();
+        let mut settings = AppSettings {
+            protection_enabled: false,
+            ..Default::default()
+        };
+        settings.general.auto_update_filters_hours = 12;
+        assert!(!is_auto_update_due(&settings, now));
+
+        settings.protection_enabled = true;
+        settings.general.auto_update_filters_hours = 0;
+        assert!(!is_auto_update_due(&settings, now));
+
+        settings.general.auto_update_filters_hours = 12;
+        // Default has enabled external subs with last_updated = None.
+        assert!(is_auto_update_due(&settings, now));
+
+        let fresh = (now - chrono::Duration::hours(2)).to_rfc3339();
+        let stale = (now - chrono::Duration::hours(13)).to_rfc3339();
+        for sub in &mut settings.ad_blocker.subscriptions {
+            if !sub.builtin {
+                sub.last_updated = Some(fresh.clone());
+            }
+        }
+        settings.browsing_security.last_updated = Some(fresh.clone());
+        assert!(!is_auto_update_due(&settings, now));
+
+        // Disabled stale sub does not trigger update.
+        settings.ad_blocker.subscriptions.push(FilterSubscription {
+            id: "disabled-ext".into(),
+            name: "Disabled".into(),
+            description: String::new(),
+            category: FilterCategory::Ads,
+            url: "https://example.com/list.txt".into(),
+            enabled: false,
+            builtin: false,
+            rule_count: 0,
+            last_updated: Some(stale.clone()),
+            last_error: None,
+        });
+        assert!(!is_auto_update_due(&settings, now));
+
+        // Stale threat feed triggers update when browsing security is enabled.
+        settings.browsing_security.enabled = true;
+        settings.browsing_security.threat_list_url = "https://example.com/threats.txt".into();
+        settings.browsing_security.last_updated = Some(stale);
+        assert!(is_auto_update_due(&settings, now));
+
+        settings.browsing_security.enabled = false;
+        assert!(!is_auto_update_due(&settings, now));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_utf8_rejects_oversized_content_length_and_chunked_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.contains("GET /big-cl ") {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nConnection: close\r\n\r\nabc")
+                        .await;
+                } else if req.contains("GET /big-chunked ") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n20\r\n01234567890123456789012345678901\r\n20\r\n01234567890123456789012345678901\r\n",
+                        )
+                        .await;
+                } else {
+                    let body = "||ok.example^";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r1 = client
+            .get(format!("http://{addr}/big-cl"))
+            .send()
+            .await
+            .unwrap();
+        assert!(read_bounded_utf8(r1, 32).await.is_err());
+
+        let r2 = client
+            .get(format!("http://{addr}/big-chunked"))
+            .send()
+            .await
+            .unwrap();
+        assert!(read_bounded_utf8(r2, 40).await.is_err());
+
+        let r3 = client
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_bounded_utf8(r3, 64).await.unwrap(), "||ok.example^");
+
+        server.await.unwrap();
     }
 }

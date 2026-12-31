@@ -72,6 +72,8 @@ pub struct UserRuleEntry {
 #[serde(rename_all = "camelCase")]
 pub struct AdBlockerSettings {
     pub enabled: bool,
+    #[serde(default)]
+    pub low_memory_mode: bool,
     pub subscriptions: Vec<FilterSubscription>,
     pub user_rules: Vec<UserRuleEntry>,
     pub allowlist: Vec<String>,
@@ -82,6 +84,7 @@ impl Default for AdBlockerSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            low_memory_mode: false,
             subscriptions: vec![
                 FilterSubscription {
                     id: "builtin-starter".into(),

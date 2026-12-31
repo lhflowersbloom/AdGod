@@ -32,6 +32,171 @@ pub struct PageCosmetics {
     pub injected_script: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SnapshotMeta {
+    version: String,
+    fingerprint: String,
+    rule_count: usize,
+    source_meta: HashMap<usize, (String, bool)>,
+    domain_cosmetics: Vec<(Vec<String>, String, bool)>,
+}
+
+const SNAPSHOT_VERSION: &str = "v1";
+const SNAPSHOT_FILE_NAME: &str = ".engine_snapshot.bin";
+
+fn fnv1a_update(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
+    for (i, &b) in bytes.iter().enumerate() {
+        *h1 ^= b as u64;
+        *h1 = h1.wrapping_mul(0x100000001b3);
+        *h2 ^= (b as u64).wrapping_add(i as u64);
+        *h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    *h1 ^= 0xff;
+    *h1 = h1.wrapping_mul(0x100000001b3);
+    *h2 ^= 0xfe;
+    *h2 = h2.wrapping_mul(0x100000001b3);
+}
+
+fn compute_snapshot_fingerprint(settings: &AppSettings, data_dir: &Path) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    fnv1a_update(&mut h1, &mut h2, SNAPSHOT_VERSION.as_bytes());
+    fnv1a_update(&mut h1, &mut h2, env!("CARGO_PKG_VERSION").as_bytes());
+    fnv1a_update(
+        &mut h1,
+        &mut h2,
+        if settings.ad_blocker.low_memory_mode { b"1" } else { b"0" },
+    );
+    for sub in &settings.ad_blocker.subscriptions {
+        if !sub.enabled {
+            continue;
+        }
+        fnv1a_update(&mut h1, &mut h2, b"sub");
+        fnv1a_update(&mut h1, &mut h2, sub.id.as_bytes());
+        fnv1a_update(&mut h1, &mut h2, sub.name.as_bytes());
+        fnv1a_update(&mut h1, &mut h2, sub.url.as_bytes());
+        let cat = format!("{:?}", sub.category);
+        fnv1a_update(&mut h1, &mut h2, cat.as_bytes());
+        if sub.builtin || sub.url.starts_with("builtin://") {
+            fnv1a_update(&mut h1, &mut h2, b"builtin");
+            fnv1a_update(&mut h1, &mut h2, STARTER_FILTERS.as_bytes());
+        } else {
+            let file_path = data_dir.join("filters").join(format!("{}.txt", sub.id));
+            if let Ok(meta) = fs::metadata(&file_path) {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let stamp = format!("{}:{}", meta.len(), mtime);
+                fnv1a_update(&mut h1, &mut h2, stamp.as_bytes());
+            } else {
+                fnv1a_update(&mut h1, &mut h2, b"missing");
+            }
+        }
+    }
+    for u in &settings.ad_blocker.user_rules {
+        if !u.enabled {
+            continue;
+        }
+        let trimmed = u.rule.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') {
+            continue;
+        }
+        fnv1a_update(&mut h1, &mut h2, b"usr");
+        fnv1a_update(&mut h1, &mut h2, trimmed.as_bytes());
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn try_load_snapshot(data_dir: &Path, fingerprint: &str) -> Option<CompiledAdblock> {
+    let path = data_dir.join("filters").join(SNAPSHOT_FILE_NAME);
+    let data = fs::read(&path).ok()?;
+    if data.len() < 4 {
+        return None;
+    }
+    let meta_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let body_start = 4usize.checked_add(meta_len)?;
+    if data.len() < body_start {
+        return None;
+    }
+    let meta: SnapshotMeta = serde_json::from_slice(&data[4..body_start]).ok()?;
+    if meta.version != SNAPSHOT_VERSION || meta.fingerprint != fingerprint {
+        return None;
+    }
+    let mut engine = Engine::default();
+    engine.deserialize(&data[body_start..]).ok()?;
+    engine.use_resources(crate::engine::scriptlets::builtin_scriptlet_resources());
+    Some(CompiledAdblock {
+        engine,
+        rule_count: meta.rule_count,
+        source_meta: meta.source_meta,
+        domain_cosmetics: meta.domain_cosmetics,
+    })
+}
+
+fn replace_binary_file(temp: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if target.exists() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
+        let target_w: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let temp_w: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            ReplaceFileW(
+                PCWSTR(target_w.as_ptr()),
+                PCWSTR(temp_w.as_ptr()),
+                PCWSTR::null(),
+                REPLACE_FILE_FLAGS(0),
+                None,
+                None,
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+        return Ok(());
+    }
+    fs::rename(temp, target)
+}
+
+fn save_snapshot(data_dir: &Path, fingerprint: &str, compiled: &CompiledAdblock) {
+    let meta = SnapshotMeta {
+        version: SNAPSHOT_VERSION.to_string(),
+        fingerprint: fingerprint.to_string(),
+        rule_count: compiled.rule_count,
+        source_meta: compiled.source_meta.clone(),
+        domain_cosmetics: compiled.domain_cosmetics.clone(),
+    };
+    let Ok(meta_bytes) = serde_json::to_vec(&meta) else {
+        return;
+    };
+    let Ok(meta_len) = u32::try_from(meta_bytes.len()) else {
+        return;
+    };
+    let engine_bytes = compiled.engine.serialize();
+    let mut payload = Vec::with_capacity(4 + meta_bytes.len() + engine_bytes.len());
+    payload.extend_from_slice(&meta_len.to_be_bytes());
+    payload.extend_from_slice(&meta_bytes);
+    payload.extend_from_slice(&engine_bytes);
+
+    let dir = data_dir.join("filters");
+    if let Err(err) = fs::create_dir_all(&dir) {
+        tracing::debug!("Failed to create snapshot dir: {err}");
+        return;
+    }
+    let target = dir.join(SNAPSHOT_FILE_NAME);
+    let temp = dir.join(format!(".engine_snapshot.{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(err) = fs::write(&temp, &payload) {
+        tracing::debug!("Failed to write engine snapshot temp file: {err}");
+        return;
+    }
+    if let Err(err) = replace_binary_file(&temp, &target) {
+        let _ = fs::remove_file(&temp);
+        tracing::debug!("Failed to replace engine snapshot: {err}");
+    }
+}
+
 struct CompiledAdblock {
     engine: Engine,
     rule_count: usize,
@@ -112,7 +277,18 @@ impl AdblockManager {
     }
 
     fn compile(settings: &AppSettings, data_dir: &Path, include_external: bool) -> CompiledAdblock {
-        let mut filter_set = FilterSet::new(true);
+        let snapshot_fingerprint = if include_external {
+            let fp = compute_snapshot_fingerprint(settings, data_dir);
+            if let Some(cached) = try_load_snapshot(data_dir, &fp) {
+                tracing::info!("Loaded adblock engine from snapshot ({} rules)", cached.rule_count);
+                return cached;
+            }
+            Some(fp)
+        } else {
+            None
+        };
+
+        let mut filter_set = FilterSet::new(!settings.ad_blocker.low_memory_mode);
         let mut source_meta: HashMap<usize, (String, bool)> = HashMap::new();
         let mut domain_cosmetics: Vec<(Vec<String>, String, bool)> = Vec::new();
         let mut total_rules = 0usize;
@@ -161,12 +337,18 @@ impl AdblockManager {
 
         let mut engine = Engine::new_with_filter_set(filter_set);
         engine.use_resources(crate::engine::scriptlets::builtin_scriptlet_resources());
-        CompiledAdblock {
+        let compiled = CompiledAdblock {
             engine,
             rule_count: total_rules,
             source_meta,
             domain_cosmetics,
+        };
+        if let Some(fp) = snapshot_fingerprint {
+            if Self::has_downloaded_external_filters(settings, data_dir) || total_rules >= 500 {
+                save_snapshot(data_dir, &fp, &compiled);
+            }
         }
+        compiled
     }
 
     fn host_matches_allowlist(host: &str, allowlist: &[String]) -> bool {
@@ -792,6 +974,114 @@ mod tests {
             exc.injected_script
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_cache_reuses_valid_snapshot_and_invalidates_on_change() {
+        let tmp = std::env::temp_dir().join(format!("rg_snapshot_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("filters")).unwrap();
+        let sub_path = tmp.join("filters").join("ext-snap.txt");
+        fs::write(&sub_path, "||snap-first.example^\next.snap##.snap-ad\n").unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.ad_blocker.subscriptions.push(crate::config::models::FilterSubscription {
+            id: "ext-snap".into(),
+            name: "Snap Sub".into(),
+            description: String::new(),
+            category: FilterCategory::Ads,
+            url: "https://example.com/snap.txt".into(),
+            enabled: true,
+            builtin: false,
+            rule_count: 2,
+            last_updated: None,
+            last_error: None,
+        });
+
+        let m1 = AdblockManager::new(&settings, &tmp);
+        let snap_file = tmp.join("filters").join(SNAPSHOT_FILE_NAME);
+        assert!(snap_file.exists(), "snapshot file should be persisted");
+        assert!(
+            m1.check_request(
+                "https://snap-first.example/ad.js",
+                "https://page.example/",
+                "script",
+                "GET",
+                "page.example",
+                "snap-first.example",
+            )
+            .blocked
+        );
+
+        // Second load hits the snapshot cache and preserves scriptlets & domain cosmetics.
+        let fp = compute_snapshot_fingerprint(&settings, &tmp);
+        let loaded = try_load_snapshot(&tmp, &fp).expect("snapshot should load");
+        assert_eq!(loaded.rule_count, m1.total_rules());
+
+        let m2 = AdblockManager::new(&settings, &tmp);
+        assert!(
+            m2.check_request(
+                "https://snap-first.example/ad.js",
+                "https://page.example/",
+                "script",
+                "GET",
+                "page.example",
+                "snap-first.example",
+            )
+            .blocked
+        );
+        let cos = m2.get_page_cosmetics("https://ext.snap/", "ext.snap", "<html></html>");
+        assert!(cos.dom_shield_selectors.iter().any(|s| s == ".snap-ad"));
+
+        // Modifying the filter file invalidates the snapshot fingerprint.
+        fs::write(
+            &sub_path,
+            "||snap-second.example^\n||extra-longer-rule.example^\n",
+        )
+        .unwrap();
+        assert!(try_load_snapshot(&tmp, &compute_snapshot_fingerprint(&settings, &tmp)).is_none());
+        let m3 = AdblockManager::new(&settings, &tmp);
+        assert!(
+            m3.check_request(
+                "https://snap-second.example/ad.js",
+                "https://page.example/",
+                "script",
+                "GET",
+                "page.example",
+                "snap-second.example",
+            )
+            .blocked
+        );
+
+        // Toggling low_memory_mode also invalidates the snapshot.
+        settings.ad_blocker.low_memory_mode = true;
+        assert!(try_load_snapshot(&tmp, &compute_snapshot_fingerprint(&settings, &tmp)).is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn low_memory_mode_still_blocks_requests_and_cosmetics() {
+        let tmp = std::env::temp_dir().join(format!("rg_lowmem_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("filters")).unwrap();
+        let mut settings = AppSettings::default();
+        settings.ad_blocker.low_memory_mode = true;
+        let manager = AdblockManager::new(&settings, &tmp);
+
+        let d = manager.check_request(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com/",
+            "script",
+            "GET",
+            "example.com",
+            "pagead2.googlesyndication.com",
+        );
+        assert!(d.blocked);
+        let cos = manager.get_page_cosmetics(
+            "https://www.baidu.com/",
+            "www.baidu.com",
+            r#"<html><body><div class="ec-tuiguang"></div></body></html>"#,
+        );
+        assert!(cos.dom_shield_selectors.iter().any(|s| s.contains("ec-tuiguang")));
         let _ = fs::remove_dir_all(&tmp);
     }
 }
