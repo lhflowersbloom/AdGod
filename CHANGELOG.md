@@ -2,6 +2,28 @@
 
 按版本记录面向用户的变化、升级注意事项和已知限制。安装和网络恢复步骤见 [README](README.md)。
 
+## [1.2.1] — 2027-01-01
+
+### 升级提示
+
+- Windows x64 提供 EXE 和 MSI 两种安装包，均未进行代码签名。请从本仓库下载并使用随附的 `SHA256SUMS.txt` 核对文件。
+- 从 v1.2.0 升级时，先恢复系统 DNS、关闭代理接管并从托盘退出，再使用同类型安装包升级。保留应用数据，升级后重新加载浏览器扩展。
+- MSI 用户升级后，桌面端会自动将 Chrome / Edge 扩展目录同步到用户可写的数据目录，重新加载扩展时请选择桌面端展示的新路径。
+
+### 新增
+
+- 浏览器扩展端同步支持 10 项内置安全 `+js(...)` 脚本注入规则及例外规则（Chrome、Edge、Firefox 均无需额外权限），与桌面端保持一致。
+
+### 改进
+
+- 为运行期 TLS 失败记录、自动绕过列表、证书固定列表和已发现应用补充容量上限与失败窗口衰减，降低长期运行内存增长与偶发抖动误绕过风险。
+- SQLite 统计批量写入增加内存预聚合与语句缓存，降低高频请求下的数据库写入开销。
+- 消除域名归属、元素隐藏与 DNS 过滤热路径中的重复字符串分配，精简依赖特性并启用 Release 符号剥离与 Thin LTO。
+
+### 修复
+
+- 修复通过 MSI 安装到 `Program Files` 后，Chrome / Edge 加载解压扩展时因目录只读导致 `ads.json: Internal error while parsing rules.` 的问题。
+
 ## [1.2.0] — 2026-12-31
 
 ### 升级提示
@@ -73,6 +95,7 @@
 - 提供本地代理、DNS 过滤、可选 HTTPS 解密、自定义规则、订阅、白名单、过滤日志和统计。
 - 桌面端首次启动时为当前用户注册 Native Messaging Host。
 
+[1.2.1]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.2.1
 [1.2.0]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.2.0
 [1.1.0]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.1.0
 [1.0.0]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.0.0
