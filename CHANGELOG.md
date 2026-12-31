@@ -2,6 +2,30 @@
 
 按版本记录面向用户的变化、升级注意事项和已知限制。安装和网络恢复步骤见 [README](README.md)。
 
+## [1.2.2] — 2027-01-01
+
+### 升级提示
+
+- Windows x64 提供 EXE 和 MSI 两种安装包，均未进行代码签名。请从本仓库下载并使用随附的 `SHA256SUMS.txt` 核对文件。
+- 从 v1.2.1 升级时，先恢复系统 DNS、关闭代理接管并从托盘退出，再使用同类型安装包升级。保留应用数据，升级后重新加载浏览器扩展。
+
+### 新增
+
+- 支持后台定时自动更新规则订阅与威胁库，可在「应用设置」中调整周期或关闭。
+- 新增「低内存规则模式」与规则引擎二进制快照缓存，降低内存占用并加快二次启动加载。
+- MITM 代理新增客户端 HTTP/2（`h2`）与 WebSocket（`ws://` / `wss://`）双向隧道支持。
+
+### 改进
+
+- 配置读取改为无锁 `ArcSwap`，SQLite 统计刷盘、证书签发与重型桌面命令迁出异步主路径，过滤日志页支持虚拟滚动。
+- 代理入站增加并发连接上限；DNS 内部解析支持 `A` + `AAAA` 双栈合并查询，DoT 上游支持空闲连接复用。
+- 扩展端按域名预索引元素隐藏与脚本规则，桌面/扩展 DOM Shield 增加 150ms 节流与增量扫描，规则订阅改为流式限额与并发下载。
+- 统一 TLS 加密后端为 `ring`（移除重复编译的 `aws-lc-rs`），HTML 注入改为按次生成 `nonce` 重写 CSP 保留原站防护，桌面 WebView2 启用最小化 CSP，浏览安全令牌/临时放行列表补齐容量上限。
+
+### 修复
+
+- 修复系统托盘点击「检查规则更新」下载新订阅后未触发规则引擎重载的问题。
+
 ## [1.2.1] — 2027-01-01
 
 ### 升级提示
@@ -95,6 +119,7 @@
 - 提供本地代理、DNS 过滤、可选 HTTPS 解密、自定义规则、订阅、白名单、过滤日志和统计。
 - 桌面端首次启动时为当前用户注册 Native Messaging Host。
 
+[1.2.2]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.2.2
 [1.2.1]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.2.1
 [1.2.0]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.2.0
 [1.1.0]: https://github.com/lhflowersbloom/AdGod/releases/tag/v1.1.0

@@ -8,11 +8,11 @@ Windows 广告过滤与隐私防护工具。桌面端通过本地代理和 DNS �
 
 适用于 Windows 10 / 11 x64，需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。两个安装包都包含 Chrome、Edge 和 Firefox 扩展资源，选择一个即可。
 
-| v1.1.0 下载 | 适用场景 |
+| v1.2.2 下载 | 适用场景 |
 | --- | --- |
-| [EXE 安装程序](https://github.com/lhflowersbloom/AdGod/releases/download/v1.1.0/AdGod_1.1.0_x64-setup.exe) | 为当前用户安装，推荐个人使用 |
-| [MSI 安装包](https://github.com/lhflowersbloom/AdGod/releases/download/v1.1.0/AdGod_1.1.0_x64_en-US.msi) | 使用 Windows Installer 进行计算机级安装 |
-| [SHA256SUMS.txt](https://github.com/lhflowersbloom/AdGod/releases/download/v1.1.0/SHA256SUMS.txt) | 用 `Get-FileHash .\文件名 -Algorithm SHA256` 核对下载文件 |
+| [EXE 安装程序](https://github.com/lhflowersbloom/AdGod/releases/download/v1.2.2/AdGod_1.2.2_x64-setup.exe) | 为当前用户安装，推荐个人使用 |
+| [MSI 安装包](https://github.com/lhflowersbloom/AdGod/releases/download/v1.2.2/AdGod_1.2.2_x64_en-US.msi) | 使用 Windows Installer 进行计算机级安装 |
+| [SHA256SUMS.txt](https://github.com/lhflowersbloom/AdGod/releases/download/v1.2.2/SHA256SUMS.txt) | 用 `Get-FileHash .\文件名 -Algorithm SHA256` 核对下载文件 |
 
 本版 EXE 和 MSI 未进行代码签名，Windows 可能提示发布者未知。请从本仓库的 Releases 页面下载并核对校验值。哈希校验只能确认文件一致性，不能验证发布者身份。
 
@@ -33,7 +33,7 @@ Windows 广告过滤与隐私防护工具。桌面端通过本地代理和 DNS �
 
 安装桌面端后先启动一次，完成当前用户的 Native Messaging 注册。下列路径以 `adgod.exe` 所在目录为起点。
 
-- **Chrome / Edge**：打开 `chrome://extensions` 或 `edge://extensions`，启用开发者模式，选择“加载已解压的扩展程序”，选中 `_up_\extension\dist`（包含 `manifest.json` 的目录）。保留该目录，浏览器之后仍会读取它。
+- **Chrome / Edge**：打开 `chrome://extensions` 或 `edge://extensions`，启用开发者模式，选择“加载已解压的扩展程序”，选中桌面端展示的扩展目录（EXE 通常为 `_up_\extension\dist`；MSI 安装至只读目录时会自动同步到 `%APPDATA%\AdGod\AdGod\data\extensions\chrome`）。保留该目录，浏览器之后仍会读取它。
 - **Firefox**：随包提供的 `_up_\extension\adgod-firefox.xpi` 未经 Mozilla 签名。可在 `about:debugging#/runtime/this-firefox` 中临时加载该文件，重启 Firefox 后需重新加载。标准版的长期安装需要签名版本。
 
 在扩展设置中检查桌面端连接状态。首次连接失败时，请完全退出浏览器再打开，确认桌面和浏览器使用同一 Windows 账户。
@@ -64,7 +64,7 @@ EXE 卸载向导可勾选删除应用数据。以下命令也会**删除当前�
 .\uninstall.exe /S /DELETEAPPDATA
 
 # MSI：指定当前安装版本的 MSI 文件
-msiexec /x ".\AdGod_1.1.0_x64_en-US.msi" DELETEAPPDATA=1
+msiexec /x ".\AdGod_1.2.2_x64_en-US.msi" DELETEAPPDATA=1
 ```
 
 ## 开发与测试

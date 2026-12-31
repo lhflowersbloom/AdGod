@@ -1,7 +1,7 @@
 # Chrome Web Store Listing — AdGod AdBlocker
 
 - **Last Updated:** 2027-01-01
-- **Version:** 1.2.1
+- **Version:** 1.2.2
 - **Category:** Productivity / Privacy
 
 ## Summary (max 132 chars)
