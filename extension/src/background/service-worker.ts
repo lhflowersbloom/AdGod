@@ -1,5 +1,6 @@
 import { compileFilterText, parseCosmeticRule } from "../shared/adblockParser";
 import { lookupCompany } from "../shared/companyDb";
+import { executeScriptletsInMainWorld, normalizeScriptletName } from "../shared/scriptlets";
 import {
   clearLogs,
   defaultSettings,
@@ -990,7 +991,7 @@ if (chrome.webRequest?.onErrorOccurred) {
   );
 }
 
-chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendResponse) => {
   (async () => {
     try {
       switch (message.type) {
@@ -1215,6 +1216,39 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResp
               target: { tabId },
               files: ["content/element-picker.js"],
             });
+          }
+          sendResponse({ ok: true });
+          break;
+        }
+        case "INJECT_SCRIPTLETS": {
+          const tabId = sender.tab?.id;
+          if (tabId !== undefined && Array.isArray(message.calls)) {
+            const validated = message.calls
+              .slice(0, 32)
+              .map((c) => {
+                const name = typeof c?.name === "string" ? normalizeScriptletName(c.name) : null;
+                if (!name) return null;
+                const args = Array.isArray(c.args)
+                  ? c.args.slice(0, 4).map((a) => String(a))
+                  : [];
+                return { name, args };
+              })
+              .filter((c): c is { name: NonNullable<ReturnType<typeof normalizeScriptletName>>; args: string[] } => c !== null);
+            if (validated.length > 0) {
+              try {
+                await chrome.scripting.executeScript({
+                  target:
+                    sender.frameId !== undefined
+                      ? { tabId, frameIds: [sender.frameId] }
+                      : { tabId },
+                  world: "MAIN",
+                  func: executeScriptletsInMainWorld,
+                  args: [validated],
+                });
+              } catch {
+                // ignore restricted/closed tabs or frames
+              }
+            }
           }
           sendResponse({ ok: true });
           break;

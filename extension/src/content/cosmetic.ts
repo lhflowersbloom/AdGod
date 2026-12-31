@@ -1,4 +1,5 @@
 import { cosmeticMatchesHost, parseCosmeticRule } from "../shared/adblockParser";
+import { resolveHostScriptlets } from "../shared/scriptlets";
 import { getSettings, isDomainAllowlisted } from "../shared/storage";
 
 interface StarterCosmetic {
@@ -186,6 +187,7 @@ async function applyCosmeticStyles(): Promise<void> {
         if (inline) enforced.add(parsed.selector);
       }
     }
+    const scriptletLines: string[] = [];
     const subscriptions = settings.subscriptions.filter((s) => s.enabled);
     if (subscriptions.length) {
       const stored = await chrome.storage.local.get("rg_sub_texts");
@@ -194,14 +196,27 @@ async function applyCosmeticStyles(): Promise<void> {
         const text = texts?.[sub.id];
         if (typeof text !== "string") continue;
         for (const line of text.split(/\r?\n/)) {
-          if (line.includes("##") || line.includes("#@#")) addRule(line, false);
+          if (line.includes("##+js(") || line.includes("#@#+js(")) scriptletLines.push(line);
+          else if (line.includes("##") || line.includes("#@#")) addRule(line, false);
         }
       }
     }
     for (const entry of settings.userRules) {
-      if (entry.enabled) addRule(entry.rule, true);
+      if (!entry.enabled) continue;
+      if (entry.rule.includes("##+js(") || entry.rule.includes("#@#+js(")) {
+        scriptletLines.push(entry.rule);
+      } else {
+        addRule(entry.rule, true);
+      }
     }
     if (current !== revision) return;
+
+    const scriptlets = resolveHostScriptlets(scriptletLines, hostname);
+    if (scriptlets.length > 0) {
+      chrome.runtime
+        .sendMessage({ type: "INJECT_SCRIPTLETS", calls: scriptlets })
+        .catch(() => {});
+    }
 
     for (const exc of exceptions) {
       selectors.delete(exc);

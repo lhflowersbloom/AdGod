@@ -309,3 +309,62 @@ assert.ok(!us.id.startsWith("_"), "User script id must not start with underscore
 assert.ok(us.matches.includes("https://*.example.com/*"));
 
 console.log("✅ adblockParser unit assertions PASSED!");
+
+// Shared scriptlets unit assertions
+const bundledScriptlets = await esbuild({
+  entryPoints: [path.join(extDir, "src/shared/scriptlets.ts")],
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  write: false,
+});
+const scriptletsUrl = `data:text/javascript;base64,${Buffer.from(bundledScriptlets.outputFiles[0].text).toString("base64")}`;
+const scriptlets = await import(scriptletsUrl);
+
+assert.deepEqual(scriptlets.parseScriptletRule("example.com##+js(set-constant, adFlag, false)"), {
+  domains: ["example.com"],
+  name: "set-constant",
+  args: ["adFlag", "false"],
+  isException: false,
+});
+assert.deepEqual(scriptlets.parseScriptletRule("example.com##+js(set, foo, 42)"), {
+  domains: ["example.com"],
+  name: "set-constant",
+  args: ["foo", "42"],
+  isException: false,
+});
+assert.equal(scriptlets.parseScriptletRule("example.com##+js(evil-eval, 1)"), null);
+assert.deepEqual(
+  scriptlets.resolveHostScriptlets(
+    [
+      "example.com,~news.example.com##+js(set-constant, adFlag, false)",
+      "example.com##+js(set, foo, 42)",
+      "example.com#@#+js(set-constant, adFlag, false)",
+    ],
+    "www.example.com"
+  ),
+  [{ name: "set-constant", args: ["foo", "42"] }]
+);
+assert.deepEqual(
+  scriptlets.resolveHostScriptlets(
+    ["example.com##+js(set-constant, a, 1)", "example.com#@#+js(set-constant)"],
+    "example.com"
+  ),
+  []
+);
+assert.deepEqual(
+  scriptlets.resolveHostScriptlets(
+    ["example.com##+js(noopjs)", "example.com#@#+js()"],
+    "example.com"
+  ),
+  []
+);
+assert.deepEqual(
+  scriptlets.resolveHostScriptlets(
+    ["example.com,~news.example.com##+js(set-constant, adFlag, false)"],
+    "www.news.example.com"
+  ),
+  []
+);
+
+console.log("✅ scriptlets unit assertions PASSED!");

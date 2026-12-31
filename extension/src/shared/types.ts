@@ -178,7 +178,8 @@ export type RuntimeMessage =
   | { type: "OPEN_DESKTOP_PAGE"; page?: string }
   | { type: "REFRESH_DESKTOP_STATUS"; domain?: string }
   | { type: "SHOW_TOAST"; text: string; kind?: "ok" | "err" | "info" }
-  | { type: "REFRESH_COSMETIC" };
+  | { type: "REFRESH_COSMETIC" }
+  | { type: "INJECT_SCRIPTLETS"; calls: { name: string; args: string[] }[] };
 
 export const DEFAULT_TRACKING_PARAMS = [
   "utm_source",
