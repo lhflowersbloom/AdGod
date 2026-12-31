@@ -270,25 +270,104 @@ impl StatsDb {
             self.schedule_retry();
             return;
         };
-        let mut failed = false;
+        let mut hourly: std::collections::HashMap<i64, (i64, i64, i64, i64, i64, i64)> =
+            std::collections::HashMap::new();
+        let mut companies: std::collections::HashMap<(i64, &str), (&str, i64, i64, i64)> =
+            std::collections::HashMap::new();
+        let mut apps: std::collections::HashMap<(i64, &str), (&str, i64, i64, i64)> =
+            std::collections::HashMap::new();
+        let mut domains: std::collections::HashMap<(i64, &str), (i64, i64, i64)> =
+            std::collections::HashMap::new();
+
         for item in &batch {
             let (ad, tr, th, dns, blocked) = match item.kind {
-                StatKind::Allowed => (0u64, 0, 0, 0, 0),
+                StatKind::Allowed => (0i64, 0, 0, 0, 0),
                 StatKind::AdBlocked => (1, 0, 0, 0, 1),
                 StatKind::TrackerBlocked => (0, 1, 0, 0, 1),
                 StatKind::ThreatBlocked => (0, 0, 1, 0, 1),
                 StatKind::DnsBlocked => (0, 0, 0, 1, 1),
             };
-            let result = tx.execute("INSERT INTO hourly_stats (bucket_hour, total_requests, ads_blocked, trackers_blocked, threats_blocked, dns_blocked, bytes_saved) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(bucket_hour) DO UPDATE SET total_requests = total_requests + 1, ads_blocked = ads_blocked + ?2, trackers_blocked = trackers_blocked + ?3, threats_blocked = threats_blocked + ?4, dns_blocked = dns_blocked + ?5, bytes_saved = bytes_saved + ?6", params![item.bucket_hour, ad as i64, tr as i64, th as i64, dns as i64, item.bytes_saved as i64])
-                .and_then(|_| tx.execute("INSERT INTO company_stats (bucket_hour, company, category, total_requests, blocked_requests, bytes_saved) VALUES (?1, ?2, ?3, 1, ?4, ?5) ON CONFLICT(bucket_hour, company) DO UPDATE SET total_requests = total_requests + 1, blocked_requests = blocked_requests + ?4, bytes_saved = bytes_saved + ?5", params![item.bucket_hour, item.company, item.category, blocked as i64, item.bytes_saved as i64]))
-                .and_then(|_| tx.execute("INSERT INTO app_stats (bucket_hour, app_name, app_path, total_requests, blocked_requests, bytes_saved) VALUES (?1, ?2, ?3, 1, ?4, ?5) ON CONFLICT(bucket_hour, app_name) DO UPDATE SET total_requests = total_requests + 1, blocked_requests = blocked_requests + ?4, bytes_saved = bytes_saved + ?5", params![item.bucket_hour, item.app_name, item.app_path, blocked as i64, item.bytes_saved as i64]))
-                .and_then(|_| tx.execute("INSERT INTO domain_stats (bucket_hour, domain, total_requests, blocked_requests, bytes_saved) VALUES (?1, ?2, 1, ?3, ?4) ON CONFLICT(bucket_hour, domain) DO UPDATE SET total_requests = total_requests + 1, blocked_requests = blocked_requests + ?3, bytes_saved = bytes_saved + ?4", params![item.bucket_hour, item.domain, blocked as i64, item.bytes_saved as i64]));
-            if let Err(err) = result {
-                tracing::warn!("Stats batch write failed; retaining batch: {err}");
-                failed = true;
-                break;
-            }
+            let bytes = item.bytes_saved as i64;
+            let h = hourly.entry(item.bucket_hour).or_default();
+            h.0 += 1;
+            h.1 += ad;
+            h.2 += tr;
+            h.3 += th;
+            h.4 += dns;
+            h.5 += bytes;
+
+            let c = companies
+                .entry((item.bucket_hour, item.company.as_str()))
+                .or_insert((item.category.as_str(), 0, 0, 0));
+            c.1 += 1;
+            c.2 += blocked;
+            c.3 += bytes;
+
+            let a = apps
+                .entry((item.bucket_hour, item.app_name.as_str()))
+                .or_insert((item.app_path.as_str(), 0, 0, 0));
+            a.1 += 1;
+            a.2 += blocked;
+            a.3 += bytes;
+
+            let d = domains
+                .entry((item.bucket_hour, item.domain.as_str()))
+                .or_default();
+            d.0 += 1;
+            d.1 += blocked;
+            d.2 += bytes;
         }
+
+        let write_result: rusqlite::Result<()> = (|| {
+            let mut stmt_hourly = tx.prepare_cached(
+                "INSERT INTO hourly_stats (bucket_hour, total_requests, ads_blocked, trackers_blocked, threats_blocked, dns_blocked, bytes_saved) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(bucket_hour) DO UPDATE SET \
+                 total_requests = total_requests + ?2, ads_blocked = ads_blocked + ?3, trackers_blocked = trackers_blocked + ?4, \
+                 threats_blocked = threats_blocked + ?5, dns_blocked = dns_blocked + ?6, bytes_saved = bytes_saved + ?7",
+            )?;
+            for (bucket_hour, (total, ad, tr, th, dns, bytes)) in hourly {
+                stmt_hourly.execute(params![bucket_hour, total, ad, tr, th, dns, bytes])?;
+            }
+
+            let mut stmt_company = tx.prepare_cached(
+                "INSERT INTO company_stats (bucket_hour, company, category, total_requests, blocked_requests, bytes_saved) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(bucket_hour, company) DO UPDATE SET \
+                 total_requests = total_requests + ?4, blocked_requests = blocked_requests + ?5, bytes_saved = bytes_saved + ?6",
+            )?;
+            for ((bucket_hour, company), (category, total, blocked, bytes)) in companies {
+                stmt_company.execute(params![bucket_hour, company, category, total, blocked, bytes])?;
+            }
+
+            let mut stmt_app = tx.prepare_cached(
+                "INSERT INTO app_stats (bucket_hour, app_name, app_path, total_requests, blocked_requests, bytes_saved) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(bucket_hour, app_name) DO UPDATE SET \
+                 total_requests = total_requests + ?4, blocked_requests = blocked_requests + ?5, bytes_saved = bytes_saved + ?6",
+            )?;
+            for ((bucket_hour, app_name), (app_path, total, blocked, bytes)) in apps {
+                stmt_app.execute(params![bucket_hour, app_name, app_path, total, blocked, bytes])?;
+            }
+
+            let mut stmt_domain = tx.prepare_cached(
+                "INSERT INTO domain_stats (bucket_hour, domain, total_requests, blocked_requests, bytes_saved) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(bucket_hour, domain) DO UPDATE SET \
+                 total_requests = total_requests + ?3, blocked_requests = blocked_requests + ?4, bytes_saved = bytes_saved + ?5",
+            )?;
+            for ((bucket_hour, domain), (total, blocked, bytes)) in domains {
+                stmt_domain.execute(params![bucket_hour, domain, total, blocked, bytes])?;
+            }
+            Ok(())
+        })();
+
+        let failed = if let Err(err) = write_result {
+            tracing::warn!("Stats batch write failed; retaining batch: {err}");
+            true
+        } else {
+            false
+        };
         if failed {
             let _ = tx.rollback();
             self.metrics.flush_failures.fetch_add(1, Ordering::Relaxed);
@@ -847,6 +926,70 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 0);
+        drop(conn);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn batch_pre_aggregation_preserves_exact_totals_and_metadata() {
+        let (db, path) = test_db();
+        for i in 0..50 {
+            let (kind, bytes) = match i % 5 {
+                0 => (StatKind::Allowed, 0u64),
+                1 => (StatKind::AdBlocked, 100),
+                2 => (StatKind::TrackerBlocked, 200),
+                3 => (StatKind::ThreatBlocked, 300),
+                _ => (StatKind::DnsBlocked, 400),
+            };
+            db.record(
+                kind,
+                "Acme",
+                if i == 0 { "FirstCat" } else { "LaterCat" },
+                "browser.exe",
+                if i == 0 { "C:\\first.exe" } else { "C:\\later.exe" },
+                "ads.acme.test",
+                bytes,
+            );
+        }
+        db.flush_pending_force();
+
+        let bundle = db.query_bundle("24h");
+        assert_eq!(bundle.overview.total_requests, 50);
+        assert_eq!(bundle.overview.ads_blocked, 10);
+        assert_eq!(bundle.overview.trackers_blocked, 10);
+        assert_eq!(bundle.overview.threats_blocked, 10);
+        assert_eq!(bundle.overview.dns_blocked, 10);
+        assert_eq!(bundle.overview.bytes_saved, 10_000);
+
+        let conn = Connection::open(&path).unwrap();
+        let (c_cat, c_tot, c_blk, c_bytes): (String, i64, i64, i64) = conn
+            .query_row(
+                "SELECT category, total_requests, blocked_requests, bytes_saved FROM company_stats WHERE company = 'Acme'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((c_cat.as_str(), c_tot, c_blk, c_bytes), ("FirstCat", 50, 40, 10_000));
+
+        let (a_path, a_tot, a_blk, a_bytes): (String, i64, i64, i64) = conn
+            .query_row(
+                "SELECT app_path, total_requests, blocked_requests, bytes_saved FROM app_stats WHERE app_name = 'browser.exe'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((a_path.as_str(), a_tot, a_blk, a_bytes), ("C:\\first.exe", 50, 40, 10_000));
+
+        let (d_tot, d_blk, d_bytes): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT total_requests, blocked_requests, bytes_saved FROM domain_stats WHERE domain = 'ads.acme.test'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((d_tot, d_blk, d_bytes), (50, 40, 10_000));
+
         drop(conn);
         drop(db);
         std::fs::remove_file(path).unwrap();

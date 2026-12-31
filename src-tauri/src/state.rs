@@ -94,6 +94,9 @@ impl AppState {
         if let Ok(raw) = std::fs::read_to_string(data_dir.join("pinned_bypass.json")) {
             if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
                 for host in list {
+                    if pinned_bypass_hosts.len() >= crate::proxy::handler::MAX_PINNED_BYPASS_HOSTS {
+                        break;
+                    }
                     let h = host.trim().to_ascii_lowercase();
                     if !h.is_empty() {
                         pinned_bypass_hosts.insert(h);

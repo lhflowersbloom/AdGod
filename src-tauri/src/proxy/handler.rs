@@ -169,6 +169,12 @@ const TRANSPARENT_GIF: &[u8] = &[
     0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
 ];
 
+pub const MAX_PINNED_BYPASS_HOSTS: usize = 512;
+const MAX_TLS_FAIL_ENTRIES: usize = 256;
+const MAX_AUTO_BYPASS_APPS: usize = 256;
+const MAX_DISCOVERED_APPS: usize = 512;
+const TLS_FAIL_WINDOW: Duration = Duration::from_secs(300);
+
 #[derive(Clone)]
 pub struct ProxyContext {
     pub data_dir: PathBuf,
@@ -181,7 +187,7 @@ pub struct ProxyContext {
     pub upstream_direct: reqwest::Client,
     pub upstream_proxied: Arc<ArcSwap<Option<(String, reqwest::Client)>>>,
     pub pinned_bypass_hosts: Arc<dashmap::DashSet<String>>,
-    pub tls_fail_counts: Arc<dashmap::DashMap<String, u32>>,
+    pub tls_fail_counts: Arc<dashmap::DashMap<String, (u32, std::time::Instant)>>,
     pub auto_bypass_https_apps: Arc<dashmap::DashSet<String>>,
     pub discovered_apps: Arc<dashmap::DashMap<String, ManagedApp>>,
 }
@@ -250,6 +256,11 @@ impl ProxyContext {
         if lower.is_empty() {
             return;
         }
+        if !self.pinned_bypass_hosts.contains(&lower)
+            && self.pinned_bypass_hosts.len() >= MAX_PINNED_BYPASS_HOSTS
+        {
+            return;
+        }
         if self.pinned_bypass_hosts.insert(lower) {
             let mut list: Vec<String> = self
                 .pinned_bypass_hosts
@@ -264,6 +275,10 @@ impl ProxyContext {
     }
 
     pub fn record_app_tls_failure(&self, exe_name: &str) -> bool {
+        self.record_app_tls_failure_at(exe_name, std::time::Instant::now())
+    }
+
+    fn record_app_tls_failure_at(&self, exe_name: &str, now: std::time::Instant) -> bool {
         let lower = exe_name.trim().to_ascii_lowercase();
         if lower.is_empty() || lower == "unknown app" {
             return false;
@@ -271,11 +286,30 @@ impl ProxyContext {
         if self.auto_bypass_https_apps.contains(&lower) {
             return false;
         }
-        let mut entry = self.tls_fail_counts.entry(lower.clone()).or_insert(0);
-        *entry += 1;
-        if *entry >= 2 {
-            self.auto_bypass_https_apps.insert(lower);
-            return true;
+        if !self.tls_fail_counts.contains_key(&lower)
+            && self.tls_fail_counts.len() >= MAX_TLS_FAIL_ENTRIES
+        {
+            self.tls_fail_counts
+                .retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= TLS_FAIL_WINDOW);
+            if self.tls_fail_counts.len() >= MAX_TLS_FAIL_ENTRIES {
+                return false;
+            }
+        }
+        let should_bypass = {
+            let mut entry = self.tls_fail_counts.entry(lower.clone()).or_insert((0, now));
+            if now.saturating_duration_since(entry.1) > TLS_FAIL_WINDOW {
+                *entry = (1, now);
+            } else {
+                entry.0 += 1;
+                entry.1 = now;
+            }
+            entry.0 >= 2
+        };
+        if should_bypass {
+            self.tls_fail_counts.remove(&lower);
+            if self.auto_bypass_https_apps.len() < MAX_AUTO_BYPASS_APPS {
+                return self.auto_bypass_https_apps.insert(lower);
+            }
         }
         false
     }
@@ -310,16 +344,27 @@ impl ProxyContext {
         }
         let key = proc_info.exe_name.to_ascii_lowercase();
         let now = Utc::now().timestamp_millis();
-        self.discovered_apps
-            .entry(key)
-            .and_modify(|a| {
-                a.last_seen_ms = now;
-                a.requests_count += 1;
-                if blocked {
-                    a.blocked_count += 1;
-                }
-            })
-            .or_insert_with(|| ManagedApp {
+        if let Some(mut a) = self.discovered_apps.get_mut(&key) {
+            a.last_seen_ms = now;
+            a.requests_count += 1;
+            if blocked {
+                a.blocked_count += 1;
+            }
+            return;
+        }
+        if self.discovered_apps.len() >= MAX_DISCOVERED_APPS {
+            let oldest_key = self
+                .discovered_apps
+                .iter()
+                .min_by_key(|e| e.value().last_seen_ms)
+                .map(|e| e.key().clone());
+            if let Some(oldest) = oldest_key {
+                self.discovered_apps.remove(&oldest);
+            }
+        }
+        self.discovered_apps.insert(
+            key,
+            ManagedApp {
                 exe_name: proc_info.exe_name.clone(),
                 exe_path: proc_info.exe_path.clone(),
                 display_name: proc_info
@@ -333,7 +378,8 @@ impl ProxyContext {
                 last_seen_ms: now,
                 requests_count: 1,
                 blocked_count: if blocked { 1 } else { 0 },
-            });
+            },
+        );
     }
 
     pub fn should_exclude_https(&self, host: &str) -> bool {
@@ -1260,5 +1306,91 @@ mod tests {
                 .expect("CONNECT tunnel to chatgpt.com:443");
         assert!(used_proxy, "Expected tunnel to use proxy");
         println!("CONNECT tunnel used_proxy={used_proxy} OK");
+    }
+
+    #[test]
+    fn runtime_maps_enforce_bounds_and_tls_failure_ttl() {
+        let tmp = std::env::temp_dir().join(format!("adgod_bounds_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let settings = AppSettings::default();
+        let adblock = AdblockManager::new(&settings, &tmp);
+        let bs = BrowsingSecurityEngine::new(&tmp);
+        let log_bus = LogBus::new();
+        let stats_db = StatsDb::open(&tmp.join("stats.db")).unwrap();
+        let dns = DnsService::new(&settings, &tmp, log_bus.clone(), stats_db.clone());
+        let ctx = ProxyContext {
+            data_dir: tmp.clone(),
+            settings: Arc::new(RwLock::new(settings)),
+            adblock,
+            browsing_security: bs,
+            dns: dns.clone(),
+            log_bus,
+            stats_db,
+            upstream_direct: ProxyContext::build_direct_client(dns),
+            upstream_proxied: Arc::new(ArcSwap::from_pointee(None)),
+            pinned_bypass_hosts: Arc::new(dashmap::DashSet::new()),
+            tls_fail_counts: Arc::new(dashmap::DashMap::new()),
+            auto_bypass_https_apps: Arc::new(dashmap::DashSet::new()),
+            discovered_apps: Arc::new(dashmap::DashMap::new()),
+        };
+
+        // 1. TLS failure TTL decay: 1 failure + >5m + 1 failure does NOT bypass
+        let t0 = std::time::Instant::now();
+        assert!(!ctx.record_app_tls_failure_at("flaky.exe", t0));
+        assert!(!ctx.record_app_tls_failure_at(
+            "flaky.exe",
+            t0 + TLS_FAIL_WINDOW + Duration::from_secs(1)
+        ));
+        assert!(!ctx.auto_bypass_https_apps.contains("flaky.exe"));
+        // 2 failures within window DO bypass and remove from tls_fail_counts
+        assert!(ctx.record_app_tls_failure_at(
+            "flaky.exe",
+            t0 + TLS_FAIL_WINDOW + Duration::from_secs(10)
+        ));
+        assert!(ctx.auto_bypass_https_apps.contains("flaky.exe"));
+        assert!(!ctx.tls_fail_counts.contains_key("flaky.exe"));
+
+        // 2. auto_bypass_https_apps cap
+        for i in 0..(MAX_AUTO_BYPASS_APPS + 20) {
+            let exe = format!("capapp{i}.exe");
+            ctx.record_app_tls_failure_at(&exe, t0);
+            ctx.record_app_tls_failure_at(&exe, t0);
+        }
+        assert_eq!(ctx.auto_bypass_https_apps.len(), MAX_AUTO_BYPASS_APPS);
+
+        // 3. pinned_bypass_hosts cap
+        for i in 0..(MAX_PINNED_BYPASS_HOSTS + 20) {
+            ctx.record_pinned_host(&format!("pin{i}.example.test"));
+        }
+        assert_eq!(ctx.pinned_bypass_hosts.len(), MAX_PINNED_BYPASS_HOSTS);
+
+        // 4. discovered_apps LRU eviction
+        for i in 0..MAX_DISCOVERED_APPS {
+            let exe = format!("seen{i}.exe");
+            ctx.record_app_seen(
+                &ProcessInfo {
+                    exe_name: exe.clone(),
+                    exe_path: String::new(),
+                },
+                false,
+            );
+            // Force distinct timestamps so eviction target is deterministic.
+            if let Some(mut app) = ctx.discovered_apps.get_mut(&exe) {
+                app.last_seen_ms = i as i64;
+            }
+        }
+        assert_eq!(ctx.discovered_apps.len(), MAX_DISCOVERED_APPS);
+        ctx.record_app_seen(
+            &ProcessInfo {
+                exe_name: "newest.exe".into(),
+                exe_path: String::new(),
+            },
+            false,
+        );
+        assert_eq!(ctx.discovered_apps.len(), MAX_DISCOVERED_APPS);
+        assert!(!ctx.discovered_apps.contains_key("seen0.exe"));
+        assert!(ctx.discovered_apps.contains_key("newest.exe"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
