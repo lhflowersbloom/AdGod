@@ -178,12 +178,15 @@ const DOMAIN_COMPANIES: &[(&str, &str, &str)] = &[
 ];
 
 pub fn lookup_company(domain: &str) -> CompanyInfo {
-    let clean = domain
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let trimmed = domain.trim().trim_end_matches('.');
+    let clean: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let clean = clean.as_ref();
     for (suffix, name, category) in DOMAIN_COMPANIES {
-        if clean == *suffix || clean.ends_with(&format!(".{suffix}")) {
+        if clean == *suffix || clean.strip_suffix(*suffix).is_some_and(|p| p.ends_with('.')) {
             return CompanyInfo { name, category };
         }
     }
@@ -196,4 +199,24 @@ pub fn lookup_company(domain: &str) -> CompanyInfo {
 pub fn lookup_company_owned(domain: &str) -> (String, String) {
     let info = lookup_company(domain);
     (info.name.to_string(), info.category.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_company_enforces_label_boundaries_and_normalizes_case() {
+        let exact = lookup_company("doubleclick.net");
+        assert_eq!((exact.name, exact.category), ("Google", "Advertising"));
+
+        let sub = lookup_company("  SUB.DoubleClick.Net. ");
+        assert_eq!((sub.name, sub.category), ("Google", "Advertising"));
+
+        let partial = lookup_company("notdoubleclick.net");
+        assert_eq!((partial.name, partial.category), ("Other / Direct", "General"));
+
+        let unknown = lookup_company("example.invalid");
+        assert_eq!((unknown.name, unknown.category), ("Other / Direct", "General"));
+    }
 }

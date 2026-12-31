@@ -370,26 +370,37 @@ impl AdblockManager {
     }
 
     pub fn get_domain_cosmetic_selectors(&self, host: &str) -> Vec<String> {
-        let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let trimmed = host.trim().trim_end_matches('.');
+        let clean: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+        let clean = clean.as_ref();
         let state = self.inner.load();
-        let mut active: Vec<String> = Vec::new();
-        let mut exceptions: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut active: Vec<&str> = Vec::new();
+        let mut exceptions: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
         for (domains, selector, is_exception) in &state.domain_cosmetics {
-            let matches = |d: &str| clean == d || clean.ends_with(&format!(".{d}"));
+            let matches =
+                |d: &str| clean == d || clean.strip_suffix(d).is_some_and(|p| p.ends_with('.'));
             let excluded = domains.iter().filter_map(|d| d.strip_prefix('~')).any(matches);
             let mut included = domains.iter().filter(|d| !d.starts_with('~')).peekable();
             if excluded || (included.peek().is_some() && !included.any(|d| matches(d))) {
                 continue;
             }
+            let sel = selector.as_str();
             if *is_exception {
-                exceptions.insert(selector.clone());
-            } else if !active.contains(selector) {
-                active.push(selector.clone());
+                exceptions.insert(sel);
+            } else if !active.contains(&sel) {
+                active.push(sel);
             }
         }
-        active.retain(|s| !exceptions.contains(s));
         active
+            .into_iter()
+            .filter(|s| !exceptions.contains(s))
+            .map(str::to_string)
+            .collect()
     }
 }
 

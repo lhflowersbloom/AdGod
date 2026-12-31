@@ -106,15 +106,15 @@ impl DnsFilterEngine {
         rules
     }
 
-    fn matches_suffix(domain: &str, set: &HashSet<String>) -> Option<String> {
+    fn matches_suffix<'a>(domain: &'a str, set: &HashSet<String>) -> Option<&'a str> {
         if set.contains(domain) {
-            return Some(domain.to_string());
+            return Some(domain);
         }
         let mut rem = domain;
         while let Some(pos) = rem.find('.') {
             rem = &rem[pos + 1..];
             if set.contains(rem) {
-                return Some(rem.to_string());
+                return Some(rem);
             }
         }
         None
@@ -122,12 +122,18 @@ impl DnsFilterEngine {
 
     /// Returns Some(matched_rule) if blocked, None if allowed.
     pub fn check_domain(&self, domain: &str) -> Option<String> {
-        let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let trimmed = domain.trim().trim_end_matches('.');
+        let clean: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+        let clean = clean.as_ref();
         let rules = self.inner.load();
-        if Self::matches_suffix(&clean, &rules.allowed).is_some() {
+        if Self::matches_suffix(clean, &rules.allowed).is_some() {
             return None;
         }
-        Self::matches_suffix(&clean, &rules.blocked).map(|m| format!("||{m}^"))
+        Self::matches_suffix(clean, &rules.blocked).map(|m| format!("||{m}^"))
     }
 }
 
