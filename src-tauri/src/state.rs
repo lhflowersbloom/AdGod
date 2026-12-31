@@ -211,6 +211,11 @@ impl AppState {
         } else {
             (bundled_chrome, false)
         };
+        let chrome_path = if chrome_exists {
+            stage_writable_chrome_extension(&chrome_path, &self.data_dir)
+        } else {
+            chrome_path
+        };
 
         let (firefox_path, firefox_exists) = if bundled_firefox.is_file() {
             (bundled_firefox, true)
@@ -360,6 +365,90 @@ impl AppState {
     }
 }
 
+fn is_dir_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(".adgod-write-probe");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "_metadata" || name == ".adgod-write-probe" || name == ".adgod-stage-stamp" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_chrome_extension_into(
+    source: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> std::io::Result<PathBuf> {
+    let staged = data_dir.join("extensions").join("chrome");
+    let manifest_meta = std::fs::metadata(source.join("manifest.json"))?;
+    let modified_ms = manifest_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let stamp = format!(
+        "{}:{}:{}",
+        env!("CARGO_PKG_VERSION"),
+        manifest_meta.len(),
+        modified_ms
+    );
+    let stamp_path = staged.join(".adgod-stage-stamp");
+    if staged.join("manifest.json").exists()
+        && std::fs::read_to_string(&stamp_path)
+            .map(|s| s.trim() == stamp)
+            .unwrap_or(false)
+    {
+        return Ok(staged);
+    }
+
+    if staged.exists() {
+        std::fs::remove_dir_all(&staged)?;
+    }
+    copy_dir_recursive(source, &staged)?;
+    std::fs::write(&stamp_path, stamp)?;
+    Ok(staged)
+}
+
+/// Chromium writes `_metadata/generated_indexed_rulesets/` into unpacked MV3
+/// extension folders, which fails under read-only `Program Files` MSI installs.
+fn stage_writable_chrome_extension(source: &std::path::Path, data_dir: &std::path::Path) -> PathBuf {
+    if is_dir_writable(source) {
+        return source.to_path_buf();
+    }
+    match stage_chrome_extension_into(source, data_dir) {
+        Ok(staged) => staged,
+        Err(err) => {
+            tracing::warn!("Failed to stage writable Chrome extension: {err}");
+            source.to_path_buf()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +507,47 @@ mod tests {
         assert_eq!(state.adblock.total_rules(), rules_before);
         let reloaded = load_settings(&tmp);
         assert!(reloaded.protection_enabled);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stages_chrome_extension_and_reuses_matching_stamp() {
+        let tmp = std::env::temp_dir().join(format!("adgod_ext_stage_{}", uuid::Uuid::new_v4()));
+        let src = tmp.join("src");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(src.join("rules")).unwrap();
+        std::fs::create_dir_all(src.join("_metadata")).unwrap();
+        std::fs::write(src.join("manifest.json"), r#"{"version":"1.2.0"}"#).unwrap();
+        std::fs::write(src.join("rules").join("ads.json"), "[]").unwrap();
+        std::fs::write(src.join("_metadata").join("stale"), "ignore").unwrap();
+
+        let staged = stage_chrome_extension_into(&src, &data).unwrap();
+        assert_eq!(staged, data.join("extensions").join("chrome"));
+        assert!(staged.join("manifest.json").exists());
+        assert!(staged.join("rules").join("ads.json").exists());
+        assert!(staged.join(".adgod-stage-stamp").exists());
+        assert!(!staged.join("_metadata").exists());
+
+        // Same stamp keeps existing staged directory untouched (preserves browser _metadata).
+        let marker = staged.join("keep.txt");
+        std::fs::write(&marker, "ok").unwrap();
+        let staged_again = stage_chrome_extension_into(&src, &data).unwrap();
+        assert_eq!(staged_again, staged);
+        assert!(marker.exists());
+
+        // Changing manifest.json invalidates the stamp and re-stages cleanly.
+        std::fs::write(
+            src.join("manifest.json"),
+            r#"{"version":"1.2.1","updated":true}"#,
+        )
+        .unwrap();
+        let staged_updated = stage_chrome_extension_into(&src, &data).unwrap();
+        assert_eq!(staged_updated, staged);
+        assert!(!marker.exists());
+        assert!(std::fs::read_to_string(staged.join("manifest.json"))
+            .unwrap()
+            .contains("1.2.1"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
