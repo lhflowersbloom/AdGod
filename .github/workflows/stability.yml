@@ -1,0 +1,37 @@
+name: Windows stability
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        type: choice
+        options: ['2', '10', '30', '120', '240']
+        default: '10'
+        description: Duration in minutes
+      scenario:
+        type: choice
+        options: [mixed, http]
+        default: mixed
+        description: Loopback traffic
+permissions:
+  contents: read
+concurrency: soak-${{ github.ref }}
+jobs:
+  soak:
+    runs-on: windows-2025
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: npm run build:desktop
+      - env:
+          MINUTES: ${{ inputs.minutes }}
+          SCENARIO: ${{ inputs.scenario }}
+        run: python scripts/runner-space.py soak pwsh -NoProfile -File scripts/soak-windows.ps1 -Release -Minutes $env:MINUTES -Scenario $env:SCENARIO
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-${{ github.run_id }}
+          path: src-tauri/target/soak-*/*
+          retention-days: 7

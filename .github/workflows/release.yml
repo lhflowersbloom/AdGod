@@ -1,0 +1,64 @@
+name: Windows packages
+on:
+  workflow_dispatch:
+    inputs:
+      cold:
+        description: Skip caches to measure a clean build
+        type: boolean
+        default: true
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency: packages-${{ github.ref }}
+jobs:
+  checks:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+  browsers:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/browser.yml
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cold: ${{ inputs.cold || false }}
+      - run: python scripts/runner-space.py bundle npm.cmd run tauri -- build --bundles nsis,msi -- --locked
+      - run: ./scripts/package-ci.ps1
+      - if: always()
+        run: python scripts/runner-space.py final
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-x64-${{ github.run_id }}
+          path: artifacts/*
+          retention-days: 2
+          if-no-files-found: error
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [checks, browsers, build]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64-${{ github.run_id }}
+          path: artifacts
+      - name: Verify and create unpublished draft
+        working-directory: artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(rc|alpha|beta)\.[0-9]+)?$ ]]
+          sha256sum --check SHA256SUMS.txt
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft "${flags[@]}" --title "AdGod $TAG · Windows x64" --generate-notes ./*

@@ -1,0 +1,46 @@
+name: Prepare AdGod Windows runner
+description: Install locked dependencies without persisting build outputs
+inputs:
+  rust:
+    description: Fetch locked Cargo dependencies
+    default: 'true'
+  cold:
+    description: Skip download caches for a cold build
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        python scripts/runner-space.py start
+        'CARGO_INCREMENTAL=0','CARGO_PROFILE_DEV_DEBUG=0','CARGO_PROFILE_TEST_DEBUG=0' >> $env:GITHUB_ENV
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: '24'
+        package-manager-cache: false
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.cold != 'true'
+      with:
+        path: ~/AppData/Local/npm-cache/_cacache
+        key: npm-win24-${{ hashFiles('package-lock.json') }}
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.rust == 'true' && inputs.cold != 'true'
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+        key: cargo-win-${{ hashFiles('src-tauri/Cargo.lock') }}
+    - shell: pwsh
+      run: |
+        npm ci --no-audit --no-fund
+        if ($LASTEXITCODE) { throw 'npm ci failed' }
+        node scripts/check-version.mjs
+        if ($LASTEXITCODE) { throw 'Version mismatch' }
+        python scripts/runner-space.py npm
+    - if: inputs.rust == 'true'
+      shell: pwsh
+      run: |
+        rustc -V
+        cargo fetch --manifest-path src-tauri/Cargo.toml --locked
+        if ($LASTEXITCODE) { throw 'Cargo fetch failed' }
+        python scripts/runner-space.py dependencies

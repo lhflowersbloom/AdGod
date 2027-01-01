@@ -1,0 +1,38 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [frontend, rust, clippy]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          rust: ${{ matrix.check != 'frontend' }}
+      - run: npm run build:desktop
+      - if: matrix.check == 'frontend'
+        run: npm run ext:test:sync
+      - if: matrix.check == 'rust'
+        run: python scripts/runner-space.py tests cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib
+      - if: matrix.check == 'rust'
+        run: ./src-tauri/tests/dns_config.tests.ps1
+      - if: matrix.check == 'clippy'
+        run: python scripts/runner-space.py clippy cargo clippy --manifest-path src-tauri/Cargo.toml --locked --offline --all-targets -- -D warnings
+      - if: always()
+        run: python scripts/runner-space.py final
