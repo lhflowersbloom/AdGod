@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   Download,
+  Upload,
   RefreshCw,
   Trash2,
   ShieldCheck,
@@ -10,8 +11,9 @@ import {
   Plus,
   Waypoints,
   Activity,
+  ShieldAlert,
 } from "lucide-react";
-import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { enable as enableAutostart, disable as disableAutostart } from "@tauri-apps/plugin-autostart";
 import type { Dict } from "../i18n/zh-CN";
 import type {
@@ -39,8 +41,11 @@ interface SettingsPageProps {
   onExportCa: (path: string) => Promise<void>;
   onSetFirefoxRoots: (enabled: boolean) => Promise<void>;
   onClearPinned: () => Promise<void>;
+  onExportConfig: (path: string) => Promise<void>;
+  onImportConfig: (path: string) => Promise<void>;
   onExportDiagnostics: (path: string) => Promise<void>;
   onEmergencyResetProxy: () => Promise<void>;
+  onRestartAsAdmin: () => Promise<void>;
 }
 
 type SettingsTab = "general" | "network" | "support";
@@ -61,8 +66,11 @@ export function SettingsPage({
   onExportCa,
   onSetFirefoxRoots,
   onClearPinned,
+  onExportConfig,
+  onImportConfig,
   onExportDiagnostics,
   onEmergencyResetProxy,
+  onRestartAsAdmin,
 }: SettingsPageProps) {
   const [tab, setTab] = useState<SettingsTab>("general");
   const { settings, certStatus, chainedUpstream } = snapshot;
@@ -71,6 +79,8 @@ export function SettingsPage({
   const [manualProxyInput, setManualProxyInput] = useState(ob.manualProxy ?? "");
   const [detecting, setDetecting] = useState(false);
   const [testingUpstream, setTestingUpstream] = useState(false);
+  const [restartingAdmin, setRestartingAdmin] = useState(false);
+  const [importingConfig, setImportingConfig] = useState(false);
   const [newExcl, setNewExcl] = useState("");
 
   const patchGeneral = (partial: Partial<AppSettings["general"]>) => {
@@ -97,6 +107,37 @@ export function SettingsPage({
         filters: [{ name: "Certificate", extensions: ["crt", "pem"] }],
       });
       if (target) await onExportCa(target);
+    } catch {
+      // canceled
+    }
+  };
+
+  const handleExportConfig = async () => {
+    try {
+      const target = await saveDialog({
+        defaultPath: `adgod-backup-${Date.now()}.json`,
+        filters: [{ name: "AdGod Backup", extensions: ["json"] }],
+      });
+      if (target) await onExportConfig(target);
+    } catch {
+      // canceled
+    }
+  };
+
+  const handleImportConfig = async () => {
+    try {
+      const selected = await openDialog({
+        multiple: false,
+        filters: [{ name: "AdGod Backup", extensions: ["json"] }],
+      });
+      if (typeof selected === "string" && selected) {
+        setImportingConfig(true);
+        try {
+          await onImportConfig(selected);
+        } finally {
+          setImportingConfig(false);
+        }
+      }
     } catch {
       // canceled
     }
@@ -343,6 +384,18 @@ export function SettingsPage({
 
           <div className="card-row">
             <div>
+              <div className="row-title">{dict.settings.webAssistant}</div>
+              <div className="row-desc">{dict.settings.webAssistantDesc}</div>
+            </div>
+            <FluentToggle
+              checked={settings.network.webAssistantEnabled ?? true}
+              onChange={(v) => onUpdateNetwork({ ...settings.network, webAssistantEnabled: v })}
+              ariaLabel={dict.settings.webAssistant}
+            />
+          </div>
+
+          <div className="card-row">
+            <div>
               <div className="row-title">{dict.settings.httpsBrowsersOnly}</div>
               <div className="row-desc">{dict.settings.httpsBrowsersOnlyDesc}</div>
             </div>
@@ -559,6 +612,26 @@ export function SettingsPage({
                   ? dict.settings.wfpNeedAdmin
                   : dict.settings.wfpInactive}
               </span>
+              {!snapshot.isElevated && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={restartingAdmin}
+                  onClick={async () => {
+                    setRestartingAdmin(true);
+                    try {
+                      await onRestartAsAdmin();
+                    } finally {
+                      setRestartingAdmin(false);
+                    }
+                  }}
+                >
+                  <ShieldAlert size={13} />
+                  {restartingAdmin
+                    ? dict.settings.restartingAsAdmin
+                    : dict.settings.restartAsAdmin}
+                </button>
+              )}
             </div>
 
             <div className="stack-sm">
@@ -599,6 +672,31 @@ export function SettingsPage({
                   ariaLabel={dict.settings.wfpBlockDnsBypass}
                 />
               </div>
+
+              {snapshot.wfpStatus?.active &&
+                (snapshot.wfpStatus.exemptedProxyPaths?.length ?? 0) > 0 && (
+                  <div
+                    className="row-desc"
+                    style={{ color: "var(--accent)" }}
+                    title={snapshot.wfpStatus.exemptedProxyPaths?.join("\n")}
+                  >
+                    {dict.settings.wfpExemptedProxy.replace(
+                      "{apps}",
+                      (snapshot.wfpStatus.exemptedProxyPaths ?? [])
+                        .map((p) => p.split(/[/\\]/).pop() || p)
+                        .join(", ")
+                    )}
+                  </div>
+                )}
+
+              {snapshot.wfpStatus?.active && snapshot.wfpStatus.blockedAppCount > 0 && (
+                <div className="row-desc" style={{ color: "var(--danger)" }}>
+                  {dict.settings.wfpBlockedApps.replace(
+                    "{n}",
+                    String(snapshot.wfpStatus.blockedAppCount)
+                  )}
+                </div>
+              )}
 
               {snapshot.wfpStatus?.lastError && (
                 <div className="row-desc" style={{ color: "var(--danger, var(--warning))" }}>
@@ -745,10 +843,36 @@ export function SettingsPage({
         <div role="tabpanel" className="stack-sm">
           <div className="card">
             <div className="row-title" style={{ marginBottom: 6 }}>
+              {dict.settings.backupTitle}
+            </div>
+            <div className="row-desc" style={{ marginBottom: 12 }}>
+              {dict.settings.backupDesc}
+            </div>
+            <div className="inline-row" style={{ gap: 10, flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-sm" onClick={handleExportConfig}>
+                <Download size={14} />
+                {dict.settings.exportConfig}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={importingConfig}
+                onClick={handleImportConfig}
+              >
+                <Upload size={14} />
+                {importingConfig
+                  ? dict.settings.importingConfig
+                  : dict.settings.importConfig}
+              </button>
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="row-title" style={{ marginBottom: 6 }}>
               {dict.settings.diagTitle}
             </div>
             <div className="row-desc" style={{ marginBottom: 12 }}>
-              {dict.settings.resetProxyDesc}
+              {dict.settings.diagDesc}
             </div>
             <div className="inline-row" style={{ gap: 10 }}>
               <button type="button" className="btn btn-sm" onClick={handleExportDiag}>

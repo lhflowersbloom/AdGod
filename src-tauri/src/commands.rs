@@ -32,7 +32,6 @@ pub struct DashboardSnapshot {
     pub cert_status: CertStatus,
     pub active_system_proxy: Option<String>,
     pub chained_upstream: Option<String>,
-    pub extension_integration: crate::bridge::ExtensionIntegrationInfo,
     pub engine_loading: bool,
     pub total_ad_rules: usize,
     pub total_dns_rules: usize,
@@ -78,7 +77,6 @@ fn build_dashboard_snapshot(state: &AppState) -> DashboardSnapshot {
         cert_status: state.ca.status(),
         active_system_proxy: win_proxy::get_active_proxy_server(),
         chained_upstream,
-        extension_integration: state.extension_integration_info(),
         engine_loading: state.is_engine_loading(),
         total_ad_rules: state.adblock.total_rules(),
         total_dns_rules: state.dns.rule_count(),
@@ -110,6 +108,9 @@ fn collect_managed_apps(state: &AppState) -> Vec<ManagedApp> {
         let d = entry.value();
         map.entry(k)
             .and_modify(|existing| {
+                if existing.exe_path.trim().is_empty() && !d.exe_path.trim().is_empty() {
+                    existing.exe_path = d.exe_path.clone();
+                }
                 existing.last_seen_ms = existing.last_seen_ms.max(d.last_seen_ms);
                 existing.requests_count = existing.requests_count.max(d.requests_count);
                 existing.blocked_count = existing.blocked_count.max(d.blocked_count);
@@ -1000,7 +1001,6 @@ pub async fn export_root_ca(
 
 #[tauri::command]
 pub async fn update_network_settings(
-    app: AppHandle,
     state: State<'_, AppState>,
     network: NetworkSettings,
 ) -> Result<DashboardSnapshot, String> {
@@ -1072,12 +1072,6 @@ pub async fn update_network_settings(
             return Err(err);
         }
     };
-    if prev.bridge_port != saved.network.bridge_port {
-        state
-            .bridge
-            .ensure_started(saved.network.bridge_port, state.inner().clone(), Some(app))
-            .await?;
-    }
     let st_wfp = state.inner().clone();
     let prev_wfp_quic = prev.wfp_block_quic;
     let prev_wfp_dns = prev.wfp_block_dns_bypass;
@@ -1144,17 +1138,65 @@ pub async fn update_app_filtering(
     exe_path: String,
     filter_traffic: bool,
     filter_https: bool,
+    block_outbound: Option<bool>,
 ) -> Result<Vec<ManagedApp>, String> {
     let st = state.inner().clone();
     run_blocking(move || {
         let mut cfg = st.snapshot_settings();
-        if let Some(app) = cfg
+        let existing_idx = cfg
             .apps
-            .iter_mut()
-            .find(|a| a.exe_name.eq_ignore_ascii_case(&exe_name))
-        {
+            .iter()
+            .position(|a| a.exe_name.eq_ignore_ascii_case(&exe_name));
+        let prev_block = existing_idx
+            .map(|i| cfg.apps[i].block_outbound)
+            .unwrap_or(false);
+        let next_block = block_outbound.unwrap_or(prev_block);
+
+        let discovered_path = st
+            .proxy_ctx
+            .discovered_apps
+            .get(&exe_name.to_ascii_lowercase())
+            .map(|d| d.exe_path.trim().to_string())
+            .unwrap_or_default();
+        let existing_path = existing_idx
+            .map(|i| cfg.apps[i].exe_path.trim().to_string())
+            .unwrap_or_default();
+        let incoming_path = exe_path.trim().to_string();
+        let effective_path = if !incoming_path.is_empty() {
+            incoming_path
+        } else if !existing_path.is_empty() {
+            existing_path
+        } else {
+            discovered_path
+        };
+
+        if !prev_block && next_block {
+            if !win_dns::is_elevated() {
+                return Err(
+                    "禁止应用联网（WFP）需要管理员权限，请点击「以管理员身份重启」。".into(),
+                );
+            }
+            if effective_path.is_empty() || !std::path::Path::new(&effective_path).exists() {
+                return Err(
+                    "未获取到该应用的有效可执行文件路径，请点击「添加应用」手动选择 .exe 文件。"
+                        .into(),
+                );
+            }
+            if std::env::current_exe().ok().is_some_and(|me| {
+                me.to_string_lossy().eq_ignore_ascii_case(&effective_path)
+            }) {
+                return Err("不能禁止 AdGod 自身联网。".into());
+            }
+        }
+
+        if let Some(idx) = existing_idx {
+            let app = &mut cfg.apps[idx];
+            if app.exe_path.trim().is_empty() && !effective_path.is_empty() {
+                app.exe_path = effective_path.clone();
+            }
             app.filter_traffic = filter_traffic;
             app.filter_https = filter_https;
+            app.block_outbound = next_block;
         } else {
             cfg.apps.push(ManagedApp {
                 display_name: exe_name
@@ -1163,15 +1205,35 @@ pub async fn update_app_filtering(
                     .unwrap_or(&exe_name)
                     .to_string(),
                 exe_name: exe_name.clone(),
-                exe_path,
+                exe_path: effective_path.clone(),
                 filter_traffic,
                 filter_https,
+                block_outbound: next_block,
                 last_seen_ms: Utc::now().timestamp_millis(),
                 requests_count: 0,
                 blocked_count: 0,
             });
         }
         st.save_and_sync(cfg)?;
+
+        if prev_block != next_block {
+            if let Err(err) = st.sync_wfp() {
+                if !prev_block && next_block {
+                    let mut rb = st.snapshot_settings();
+                    if let Some(app) = rb
+                        .apps
+                        .iter_mut()
+                        .find(|a| a.exe_name.eq_ignore_ascii_case(&exe_name))
+                    {
+                        app.block_outbound = prev_block;
+                    }
+                    let _ = st.save_light(rb, false);
+                    let _ = st.sync_wfp();
+                    return Err(err);
+                }
+                tracing::warn!("WFP sync skipped after app firewall change: {err}");
+            }
+        }
         Ok(collect_managed_apps(&st))
     })
     .await
@@ -1191,6 +1253,7 @@ pub async fn remove_managed_app(
             .discovered_apps
             .remove(&exe_name.to_ascii_lowercase());
         st.save_and_sync(cfg)?;
+        let _ = st.sync_wfp();
         Ok(collect_managed_apps(&st))
     })
     .await
@@ -1333,6 +1396,7 @@ pub async fn update_outbound_proxy(
         outbound_proxy.auto_detected_proxy = cfg.outbound_proxy.auto_detected_proxy.clone();
         cfg.outbound_proxy = outbound_proxy;
         st.save_and_sync(cfg)?;
+        let _ = st.sync_wfp();
         Ok(build_dashboard_snapshot(&st))
     })
     .await
@@ -1351,9 +1415,57 @@ pub async fn detect_local_proxy(state: State<'_, AppState>) -> Result<Option<Str
     let st = state.inner().clone();
     run_blocking(move || {
         st.save_and_sync(cfg)?;
+        let _ = st.sync_wfp();
         Ok(resolved)
     })
     .await
+}
+
+static RESTARTING_ADMIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+pub async fn restart_as_admin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if win_dns::is_elevated() {
+        return Ok(());
+    }
+    if RESTARTING_ADMIN
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Err("正在请求管理员权限重启，请稍候。".into());
+    }
+
+    let current_pid = std::process::id();
+    let spawn_res =
+        run_blocking(move || crate::system::win_elevation::spawn_elevated_self(current_pid)).await;
+    if let Err(err) = spawn_res {
+        RESTARTING_ADMIN.store(false, std::sync::atomic::Ordering::Release);
+        return Err(err);
+    }
+
+    let st = state.inner().clone();
+    let _ = run_blocking(move || {
+        st.wfp.stop();
+        st.proxy.stop();
+        let _ = win_proxy::restore_system_proxy(&st.data_dir);
+        st.reconcile_system_dns();
+        st.dns.stop_listener();
+        st.stats_db.flush_pending_force();
+        Ok(())
+    })
+    .await;
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        app_handle.exit(0);
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -1362,29 +1474,127 @@ pub async fn test_upstream_proxy(state: State<'_, AppState>, uri: String) -> Res
     test_upstream_uri(&uri, &cfg.network.proxy_host, cfg.network.proxy_port).await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigImportResult {
+    pub snapshot: DashboardSnapshot,
+    pub backup_path: String,
+    pub subscriptions_count: usize,
+    pub user_rules_count: usize,
+    pub allowlist_count: usize,
+    pub dns_servers_count: usize,
+    pub https_exclusions_count: usize,
+    pub apps_count: usize,
+    pub extensions_count: usize,
+}
+
 #[tauri::command]
-pub fn open_local_path(path: String, select_file: bool) -> Result<(), String> {
-    let target = std::path::Path::new(&path);
-    if !target.exists() {
-        return Err(format!("路径不存在：{path}"));
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = std::process::Command::new("explorer.exe");
-        if select_file {
-            cmd.arg(format!("/select,{path}"));
-        } else {
-            cmd.arg(&path);
+pub async fn export_config_backup(
+    state: State<'_, AppState>,
+    target_path: String,
+) -> Result<String, String> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let cfg = st.snapshot_settings();
+        let bundle = crate::config::backup::build_backup_bundle(&cfg);
+        let pretty = serde_json::to_string_pretty(&bundle)
+            .map_err(|e| format!("序列化配置备份失败: {e}"))?;
+        write_file_atomically(std::path::Path::new(&target_path), &pretty)
+            .map_err(|e| format!("导出配置备份失败: {e}"))?;
+        Ok(target_path)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn import_config_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<ConfigImportResult, String> {
+    let st = state.inner().clone();
+    let (saved, backup_path, summary) = run_blocking(move || {
+        let meta = fs::metadata(&source_path).map_err(|e| format!("读取配置备份失败: {e}"))?;
+        if meta.len() > crate::config::backup::MAX_CONFIG_BACKUP_BYTES as u64 {
+            return Err("配置文件过大（超过 8 MB 上限）。".into());
         }
-        cmd.spawn()
-            .map_err(|e| format!("无法打开资源管理器：{e}"))?;
-        Ok(())
+        let raw = fs::read_to_string(&source_path)
+            .map_err(|e| format!("读取配置备份内容失败: {e}"))?;
+        let current = st.snapshot_settings();
+        let bundle = crate::config::backup::parse_and_validate_backup(
+            &raw,
+            &current.network.proxy_host,
+            current.network.proxy_port,
+        )?;
+        let backup_path =
+            crate::config::backup::backup_existing_settings_before_import(&st.data_dir, &current)?;
+        let (merged, summary) = crate::config::backup::merge_backup_into_settings(
+            &current,
+            &bundle,
+            &st.data_dir,
+            win_dns::is_elevated(),
+        );
+        let saved = st.save_and_sync(merged)?;
+        if let Err(err) = st.sync_wfp() {
+            tracing::warn!("WFP sync skipped after config import: {err}");
+        }
+        Ok((saved, backup_path.to_string_lossy().into_owned(), summary))
+    })
+    .await?;
+
+    if saved.dns.enabled {
+        state.dns.start_listener(saved.dns.listen_port).await;
+    } else if !saved.dns.system_dns_port53 {
+        state.dns.stop_listener();
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = select_file;
-        Err("当前系统暂不支持直接打开路径".into())
+
+    let theme_str = match saved.general.theme {
+        crate::config::models::ThemeMode::Dark => "dark",
+        crate::config::models::ThemeMode::Light => "light",
+        crate::config::models::ThemeMode::System => "system",
+    };
+    if let Some(win) = app.get_webview_window("main") {
+        win_window::update_window_theme(&win, theme_str);
     }
+    let _ = app.emit("settings-synced", true);
+
+    let snapshot = build_dashboard_snapshot_async(state.inner()).await?;
+    Ok(ConfigImportResult {
+        snapshot,
+        backup_path,
+        subscriptions_count: summary.subscriptions_count,
+        user_rules_count: summary.user_rules_count,
+        allowlist_count: summary.allowlist_count,
+        dns_servers_count: summary.dns_servers_count,
+        https_exclusions_count: summary.https_exclusions_count,
+        apps_count: summary.apps_count,
+        extensions_count: summary.extensions_count,
+    })
+}
+
+pub(crate) fn build_diagnostics_json(st: &AppState) -> serde_json::Value {
+    let cfg = st.snapshot_settings();
+    let dns_listening_port = st.dns.listening_port();
+    serde_json::json!({
+        "generatedAt": Utc::now().to_rfc3339(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "isElevated": win_dns::is_elevated(),
+        "certStatus": st.ca.status(),
+        "activeSystemProxy": win_proxy::get_active_proxy_server(),
+        "chainedUpstream": crate::proxy::outbound::resolve_active_target(&cfg).map(|t| t.label),
+        "dnsListeningPort": dns_listening_port,
+        "dnsBackupPresent": st.data_dir.join("dns_backup.json").exists(),
+        "wfpStatus": st.wfp.status(),
+        "wfpDesired": crate::system::win_wfp::WfpDesiredState::from_settings(&cfg, dns_listening_port),
+        "totalAdRules": st.adblock.total_rules(),
+        "totalDnsRules": st.dns.rule_count(),
+        "dnsCache": st.dns.cache_stats(),
+        "logBus": st.log_bus.metrics(),
+        "statsDb": st.stats_db.metrics(),
+        "pinnedHosts": st.proxy_ctx.pinned_bypass_hosts.iter().map(|h| h.key().clone()).collect::<Vec<_>>(),
+        "recentLogs": st.log_bus.snapshot(200),
+        "stats24h": st.stats_db.query_bundle("24h"),
+    })
 }
 
 #[tauri::command]
@@ -1394,20 +1604,7 @@ pub async fn export_diagnostics(
 ) -> Result<String, String> {
     let st = state.inner().clone();
     run_blocking(move || {
-        let snapshot = serde_json::json!({
-            "generatedAt": Utc::now().to_rfc3339(),
-            "version": env!("CARGO_PKG_VERSION"),
-            "certStatus": st.ca.status(),
-            "activeSystemProxy": win_proxy::get_active_proxy_server(),
-            "totalAdRules": st.adblock.total_rules(),
-            "totalDnsRules": st.dns.rule_count(),
-            "dnsCache": st.dns.cache_stats(),
-            "logBus": st.log_bus.metrics(),
-            "statsDb": st.stats_db.metrics(),
-            "pinnedHosts": st.proxy_ctx.pinned_bypass_hosts.iter().map(|h| h.key().clone()).collect::<Vec<_>>(),
-            "recentLogs": st.log_bus.snapshot(200),
-            "stats24h": st.stats_db.query_bundle("24h"),
-        });
+        let snapshot = build_diagnostics_json(&st);
         let pretty = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
         fs::write(&target_path, pretty).map_err(|e| format!("导出诊断包失败: {e}"))?;
         Ok(target_path)
@@ -1418,7 +1615,6 @@ pub async fn export_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::BridgeServer;
     use crate::dns::server::DnsService;
     use crate::engine::adblock_engine::AdblockManager;
     use crate::engine::browsing_security::BrowsingSecurityEngine;
@@ -1568,8 +1764,6 @@ mod tests {
             ca: ca.clone(),
             proxy: ProxyServer::new(proxy_ctx.clone(), ca),
             proxy_ctx,
-            bridge: BridgeServer::new(),
-            connected_extensions: Arc::new(DashMap::new()),
             filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             settings_write: Default::default(),
             wfp: crate::system::win_wfp::WfpController::new(),
@@ -1649,6 +1843,21 @@ mod tests {
             "newly-updated-ad.example",
         );
         assert!(decision.blocked);
+
+        let diag = build_diagnostics_json(&state);
+        assert!(diag.get("isElevated").and_then(|v| v.as_bool()).is_some());
+        let wfp = diag.get("wfpStatus").expect("wfpStatus missing from diagnostics");
+        assert!(wfp.get("active").and_then(|v| v.as_bool()).is_some());
+        assert!(wfp.get("ruleCount").and_then(|v| v.as_u64()).is_some());
+        assert!(wfp.get("blockQuicActive").and_then(|v| v.as_bool()).is_some());
+        assert!(wfp.get("blockDnsBypassActive").and_then(|v| v.as_bool()).is_some());
+        assert!(wfp.get("blockedAppCount").and_then(|v| v.as_u64()).is_some());
+        assert!(wfp.get("exemptedProxyPaths").and_then(|v| v.as_array()).is_some());
+        assert!(wfp.get("lastError").is_some());
+        let wfp_desired = diag.get("wfpDesired").expect("wfpDesired missing from diagnostics");
+        assert!(wfp_desired.get("blockQuic").and_then(|v| v.as_bool()).is_some());
+        assert!(diag.get("dnsBackupPresent").and_then(|v| v.as_bool()).is_some());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

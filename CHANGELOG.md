@@ -2,6 +2,23 @@
 
 按版本记录面向用户的变化、升级注意事项和已知限制。安装和网络恢复步骤见 [README](README.md)。
 
+## [1.3.0] — 2027-01-02
+
+### 新增
+
+- **Windows 原生 WFP 网络增强闭环**：
+  - 自动反查本地上游代理（Clash / Mihomo / v2rayN 等）监听进程路径并加入高优先级 `PERMIT` 白名单（权重 12），避免 DNS 防绕过与 QUIC 阻断误伤上游代理流量。
+  - 「应用管理」新增按进程一键断网开关 **「禁止此应用联网（WFP）」**（权重 8，并在本地 HTTP/HTTPS/SOCKS5/WebSocket 代理入口同步拦截，防止回环绕过）。
+  - DNS 53 端口接管卡片、WFP 卡片与应用管理详情页新增 **「以管理员身份重启」** 一键 UAC 提权按钮（`ShellExecuteExW` `runas` + `--wait-pid` 无缝交接单实例锁，替换原先启动 PowerShell 的提权检测）。
+- **内置网页助手（免装浏览器扩展）**：开启保护与 HTTPS 过滤后，自动向非局域网顶层网页注入 Closed Shadow DOM 悬浮盾牌（Trusted-Types 合规、按次 `nonce` CSP 重写、按站点随机 token 鉴权），无需安装扩展即可在任意浏览器中一键暂停/恢复站点过滤、穿透浮层/iframe 点选屏蔽元素与快速打开过滤日志/桌面端。
+- **配置一键导出 / 导入**：在「设置 → 支持与关于」支持本地 `.json` 备份与换机迁移（含严格 schema 校验、自动排除 CA 私钥/证书、保留本机运行时端口绑定，并在导入前自动备份旧配置至 `data_dir/backups/`）。
+- **诊断包接入 WFP 状态快照**：`export_diagnostics` 新增 `isElevated`、`dnsListeningPort`、`dnsBackupPresent`、`chainedUpstream`、`wfpStatus` 与 `wfpDesired`。
+
+### 精简与升级提示
+
+- 移除旧版配套浏览器扩展（`extension/`）、本地 HTTP Bridge 与 Native Messaging Host / Named Pipe 服务；保留卸载器对旧版 `NativeMessagingHosts\com.adgod.bridge` 注册项的清理，方便从 v1.2.x 平滑升级与卸载。
+- 升级后如浏览器中曾加载旧版扩展，可自行移除并直接改用内置网页助手。
+
 ## [1.2.3] — 2027-01-01
 
 ### 升级提示

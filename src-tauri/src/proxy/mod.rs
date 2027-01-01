@@ -1,3 +1,4 @@
+pub mod assistant;
 pub mod ca;
 pub mod handler;
 pub mod mitm;

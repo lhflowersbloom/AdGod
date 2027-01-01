@@ -147,8 +147,9 @@ export function App() {
               onToggleHttps={(v) =>
                 rg.updateNetwork({ ...snap.settings.network, httpsFiltering: v })
               }
-              onOpenLocalPath={rg.openLocalPath}
-              onNotify={rg.pushToast}
+              onToggleWebAssistant={(v) =>
+                rg.updateNetwork({ ...snap.settings.network, webAssistantEnabled: v })
+              }
             />
           )}
 
@@ -165,9 +166,12 @@ export function App() {
             <AppManagementPage
               dict={dict}
               apps={rg.apps}
+              isElevated={snap.isElevated}
+              protectionEnabled={snap.settings.protectionEnabled}
               onRefresh={rg.refreshApps}
               onUpdateApp={rg.updateAppFiltering}
               onRemoveApp={rg.removeManagedApp}
+              onRestartAsAdmin={rg.restartAsAdmin}
             />
           )}
 
@@ -224,6 +228,7 @@ export function App() {
               onClearCache={rg.clearDnsCache}
               onBindPort53={rg.applySystemDnsPort53}
               onRestoreDns={rg.restoreSystemDns}
+              onRestartAsAdmin={rg.restartAsAdmin}
               onBack={() => navigate("protection")}
             />
           )}
@@ -269,8 +274,11 @@ export function App() {
               onExportCa={rg.exportRootCa}
               onSetFirefoxRoots={rg.setFirefoxEnterpriseRoots}
               onClearPinned={rg.clearPinnedBypass}
+              onExportConfig={rg.exportConfigBackup}
+              onImportConfig={rg.importConfigBackup}
               onExportDiagnostics={rg.exportDiagnostics}
               onEmergencyResetProxy={rg.emergencyResetProxy}
+              onRestartAsAdmin={rg.restartAsAdmin}
             />
           )}
         </main>

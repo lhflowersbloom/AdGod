@@ -62,7 +62,7 @@ pub fn build_dom_shield_script(domain_selectors: &[String]) -> String {
   var pendingRoots = [];
 
   function isExtOwned(el) {{
-    return !el || el.id === 'adgod-picker-host' || el.id === 'adgod-ext-toast-host';
+    return !el || el.id === 'adgod-picker-host' || el.id === 'adgod-ext-toast-host' || el.id === 'adgod-assistant-host';
   }}
 
   function isThirdParty(src) {{
@@ -250,7 +250,19 @@ fn add_nonce_to_tokens(tokens: &mut Vec<String>, nonce_token: &str) {
     }
 }
 
-fn rewrite_csp_header(csp: &str, nonce: &str, need_style: bool, need_script: bool) -> String {
+fn allows_connect_self(tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("'self'") || *t == "*")
+}
+
+fn rewrite_csp_header(
+    csp: &str,
+    nonce: &str,
+    need_style: bool,
+    need_script: bool,
+    need_connect_self: bool,
+) -> String {
     let nonce_token = format!("'nonce-{nonce}'");
     let mut directives: Vec<(String, Vec<String>)> = Vec::new();
     for raw in csp.split(';') {
@@ -299,11 +311,35 @@ fn rewrite_csp_header(csp: &str, nonce: &str, need_style: bool, need_script: boo
             }
         }
         if !found {
-            if let Some(mut cloned) = default_tokens {
+            if let Some(mut cloned) = default_tokens.clone() {
                 let refs: Vec<&str> = cloned.iter().map(String::as_str).collect();
                 if !allows_bare_unsafe_inline(&refs) {
                     add_nonce_to_tokens(&mut cloned, &nonce_token);
                     directives.push(("script-src".to_string(), cloned));
+                }
+            }
+        }
+    }
+
+    if need_connect_self {
+        let mut found = false;
+        for (k, v) in &mut directives {
+            if k.eq_ignore_ascii_case("connect-src") {
+                let refs: Vec<&str> = v.iter().map(String::as_str).collect();
+                if !allows_connect_self(&refs) {
+                    v.retain(|t| !t.eq_ignore_ascii_case("'none'"));
+                    v.push("'self'".to_string());
+                }
+                found = true;
+            }
+        }
+        if !found {
+            if let Some(mut cloned) = default_tokens {
+                let refs: Vec<&str> = cloned.iter().map(String::as_str).collect();
+                if !allows_connect_self(&refs) {
+                    cloned.retain(|t| !t.eq_ignore_ascii_case("'none'"));
+                    cloned.push("'self'".to_string());
+                    directives.push(("connect-src".to_string(), cloned));
                 }
             }
         }
@@ -322,7 +358,13 @@ fn rewrite_csp_header(csp: &str, nonce: &str, need_style: bool, need_script: boo
         .join("; ")
 }
 
-fn rewrite_csp_headers(headers: &mut HeaderMap, nonce: &str, need_style: bool, need_script: bool) {
+fn rewrite_csp_headers(
+    headers: &mut HeaderMap,
+    nonce: &str,
+    need_style: bool,
+    need_script: bool,
+    need_connect_self: bool,
+) {
     let report_only = hyper::header::HeaderName::from_static("content-security-policy-report-only");
     for header_name in [CONTENT_SECURITY_POLICY, report_only] {
         let existing: Vec<HeaderValue> = headers.get_all(&header_name).iter().cloned().collect();
@@ -332,7 +374,8 @@ fn rewrite_csp_headers(headers: &mut HeaderMap, nonce: &str, need_style: bool, n
         headers.remove(&header_name);
         for val in existing {
             if let Ok(raw) = val.to_str() {
-                let rewritten = rewrite_csp_header(raw, nonce, need_style, need_script);
+                let rewritten =
+                    rewrite_csp_header(raw, nonce, need_style, need_script, need_connect_self);
                 if let Ok(next_val) = HeaderValue::from_str(&rewritten) {
                     headers.append(&header_name, next_val);
                 }
@@ -347,6 +390,24 @@ pub fn inject_into_decoded_html(
     cosmetic_selectors: &[String],
     injected_css: &str,
     extra_scripts: &[(&str, &str)], // (name, js_code)
+) -> (Vec<u8>, bool) {
+    inject_into_decoded_html_with_options(
+        headers,
+        html,
+        cosmetic_selectors,
+        injected_css,
+        extra_scripts,
+        false,
+    )
+}
+
+pub fn inject_into_decoded_html_with_options(
+    headers: &mut HeaderMap,
+    html: String,
+    cosmetic_selectors: &[String],
+    injected_css: &str,
+    extra_scripts: &[(&str, &str)], // (name, js_code)
+    need_connect_self: bool,
 ) -> (Vec<u8>, bool) {
     let has_cosmetic = !cosmetic_selectors.is_empty() || !injected_css.trim().is_empty();
     let has_scripts = !extra_scripts.is_empty();
@@ -398,7 +459,13 @@ pub fn inject_into_decoded_html(
 
     let bytes = updated.into_bytes();
     headers.remove(CONTENT_ENCODING);
-    rewrite_csp_headers(headers, &nonce, has_cosmetic, has_scripts);
+    rewrite_csp_headers(
+        headers,
+        &nonce,
+        has_cosmetic || need_connect_self,
+        has_scripts,
+        need_connect_self,
+    );
     if let Ok(len_val) = HeaderValue::from_str(&bytes.len().to_string()) {
         headers.insert(CONTENT_LENGTH, len_val);
     }
@@ -488,7 +555,7 @@ mod tests {
     #[test]
     fn rewrites_csp_with_nonce_without_breaking_unsafe_inline_or_other_directives() {
         let strict = "default-src 'self'; frame-ancestors 'none'; object-src 'none'";
-        let rewritten = rewrite_csp_header(strict, "abc123", true, true);
+        let rewritten = rewrite_csp_header(strict, "abc123", true, true, false);
         assert!(rewritten.contains("default-src 'self'"));
         assert!(rewritten.contains("frame-ancestors 'none'"));
         assert!(rewritten.contains("object-src 'none'"));
@@ -496,7 +563,7 @@ mod tests {
         assert!(rewritten.contains("script-src 'self' 'nonce-abc123'"));
 
         let mixed = "script-src 'self' 'unsafe-inline'; style-src 'self'";
-        let rewritten_mixed = rewrite_csp_header(mixed, "xyz789", true, true);
+        let rewritten_mixed = rewrite_csp_header(mixed, "xyz789", true, true, false);
         assert!(
             rewritten_mixed.contains("script-src 'self' 'unsafe-inline';")
                 || rewritten_mixed.starts_with("script-src 'self' 'unsafe-inline'"),
@@ -507,5 +574,28 @@ mod tests {
             "nonce would disable bare unsafe-inline: {rewritten_mixed}"
         );
         assert!(rewritten_mixed.contains("style-src 'self' 'nonce-xyz789'"));
+    }
+
+    #[test]
+    fn rewrites_csp_connect_src_for_web_assistant() {
+        let explicit = "default-src 'self'; connect-src 'none'";
+        let out = rewrite_csp_header(explicit, "n1", true, true, true);
+        assert!(out.contains("connect-src 'self'"), "out={out}");
+        assert!(!out.contains("connect-src 'none'"), "out={out}");
+
+        let inherited = "default-src 'none'; script-src 'nonce-orig'";
+        let out2 = rewrite_csp_header(inherited, "n2", true, true, true);
+        assert!(out2.contains("connect-src 'self'"), "out2={out2}");
+        assert!(out2.contains("style-src 'nonce-n2'"), "out2={out2}");
+        assert!(out2.contains("script-src 'nonce-orig' 'nonce-n2'"), "out2={out2}");
+
+        let already_ok = "default-src 'self'; connect-src https://api.example.com 'self'";
+        let out3 = rewrite_csp_header(already_ok, "n3", true, true, true);
+        let connect_dir = out3
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("connect-src "))
+            .expect("connect-src directive missing");
+        assert_eq!(connect_dir, "connect-src https://api.example.com 'self'");
     }
 }

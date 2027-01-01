@@ -45,6 +45,37 @@ impl ProcessLookup {
     }
 }
 
+/// Resolve executable metadata for processes actively listening on a local TCP port
+/// (loopback or wildcard bind), excluding the current AdGod process.
+pub fn lookup_tcp_listener_processes(port: u16) -> Vec<ProcessInfo> {
+    #[cfg(windows)]
+    {
+        if port == 0 {
+            return Vec::new();
+        }
+        let self_pid = std::process::id();
+        let mut seen_paths = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for pid in native::lookup_tcp_listener_pids(port) {
+            if pid == self_pid {
+                continue;
+            }
+            if let Some(info) = native::query_process_info(pid) {
+                let key = info.exe_path.to_ascii_lowercase();
+                if !key.is_empty() && seen_paths.insert(key) {
+                    out.push(info);
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        Vec::new()
+    }
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -54,7 +85,8 @@ mod native {
     use windows::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
         MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_FIN_WAIT1,
-        MIB_TCP_STATE_FIN_WAIT2, TCP_TABLE_OWNER_PID_CONNECTIONS,
+        MIB_TCP_STATE_FIN_WAIT2, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_CONNECTIONS,
+        TCP_TABLE_OWNER_PID_LISTENER,
     };
     use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows::Win32::System::Threading::{
@@ -143,6 +175,113 @@ mod native {
         }
     }
 
+    pub(super) fn query_process_info(pid: u32) -> Option<ProcessInfo> {
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let result = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(path.as_mut_ptr()),
+                &mut len,
+            );
+            let _ = CloseHandle(handle);
+            result.ok()?;
+        }
+        let exe_path = String::from_utf16_lossy(path.get(..len as usize)?);
+        let exe_name = std::path::Path::new(&exe_path)
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        Some(ProcessInfo { exe_name, exe_path })
+    }
+
+    fn listener_pids_v4(words: &[u32], port: u16) -> Vec<u32> {
+        let port_be = port.to_be();
+        let Some(iter) = rows(words, size_of::<MIB_TCPROW_OWNER_PID>() / 4) else {
+            return Vec::new();
+        };
+        let mut pids = Vec::new();
+        for chunk in iter {
+            // SAFETY: one complete SDK row, composed solely of integer fields.
+            let r = unsafe {
+                chunk
+                    .as_ptr()
+                    .cast::<MIB_TCPROW_OWNER_PID>()
+                    .read_unaligned()
+            };
+            if r.dwState == MIB_TCP_STATE_LISTEN.0 as u32
+                && r.dwOwningPid != 0
+                && (r.dwLocalPort as u16) == port_be
+            {
+                let ip = std::net::Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes());
+                if ip.is_loopback() || ip.is_unspecified() {
+                    pids.push(r.dwOwningPid);
+                }
+            }
+        }
+        pids
+    }
+
+    fn listener_pids_v6(words: &[u32], port: u16) -> Vec<u32> {
+        let port_be = port.to_be();
+        let Some(iter) = rows(words, size_of::<MIB_TCP6ROW_OWNER_PID>() / 4) else {
+            return Vec::new();
+        };
+        let mut pids = Vec::new();
+        for chunk in iter {
+            // SAFETY: one complete SDK row, composed solely of integer fields.
+            let r = unsafe {
+                chunk
+                    .as_ptr()
+                    .cast::<MIB_TCP6ROW_OWNER_PID>()
+                    .read_unaligned()
+            };
+            if r.dwState == MIB_TCP_STATE_LISTEN.0 as u32
+                && r.dwOwningPid != 0
+                && (r.dwLocalPort as u16) == port_be
+            {
+                let ip = std::net::Ipv6Addr::from(r.ucLocalAddr).to_canonical();
+                if ip.is_loopback() || ip.is_unspecified() {
+                    pids.push(r.dwOwningPid);
+                }
+            }
+        }
+        pids
+    }
+
+    pub(super) fn lookup_tcp_listener_pids(port: u16) -> Vec<u32> {
+        let mut pids = Vec::new();
+        if let Some(words) = fetch(|buf, bytes| unsafe {
+            GetExtendedTcpTable(
+                Some(buf.as_mut_ptr().cast()),
+                bytes,
+                false,
+                AF_INET.0.into(),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        }) {
+            pids.extend(listener_pids_v4(&words, port));
+        }
+        if let Some(words) = fetch(|buf, bytes| unsafe {
+            GetExtendedTcpTable(
+                Some(buf.as_mut_ptr().cast()),
+                bytes,
+                false,
+                AF_INET6.0.into(),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        }) {
+            pids.extend(listener_pids_v6(&words, port));
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
     pub(super) fn lookup(peer: SocketAddr, local: SocketAddr) -> Option<ProcessInfo> {
         let canonical = |addr: SocketAddr| match addr.ip().to_canonical() {
             std::net::IpAddr::V4(ip) => SocketAddr::from((ip, addr.port())),
@@ -166,25 +305,7 @@ mod native {
             )
         })?;
         let pid = owner(&words, peer, local)?;
-        let mut path = vec![0u16; 32768];
-        let mut len = path.len() as u32;
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let result = QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(path.as_mut_ptr()),
-                &mut len,
-            );
-            let _ = CloseHandle(handle);
-            result.ok()?;
-        }
-        let exe_path = String::from_utf16_lossy(path.get(..len as usize)?);
-        let exe_name = std::path::Path::new(&exe_path)
-            .file_name()?
-            .to_string_lossy()
-            .into_owned();
-        Some(ProcessInfo { exe_name, exe_path })
+        query_process_info(pid)
     }
 
     #[cfg(test)]
@@ -265,6 +386,60 @@ mod native {
                 let mut wrong = local;
                 wrong.set_port(0);
                 assert!(lookup(peer, wrong).is_none());
+            }
+        }
+
+        #[test]
+        fn listener_row_matchers_filter_local_listen_entries() {
+            let port = 7890u16;
+            // MIB_TCPROW_OWNER_PID = 6 u32 words: state, localAddr, localPort, remoteAddr, remotePort, pid
+            let mut v4_words = [0u32; 1 + 6 * 3];
+            v4_words[0] = 3;
+            // Row 0: 127.0.0.1:7890 LISTEN pid=111 (match)
+            v4_words[1] = MIB_TCP_STATE_LISTEN.0 as u32;
+            v4_words[2] = u32::from_ne_bytes([127, 0, 0, 1]);
+            v4_words[3] = port.to_be().into();
+            v4_words[6] = 111;
+            // Row 1: 0.0.0.0:7890 LISTEN pid=222 (match)
+            v4_words[7] = MIB_TCP_STATE_LISTEN.0 as u32;
+            v4_words[8] = u32::from_ne_bytes([0, 0, 0, 0]);
+            v4_words[9] = port.to_be().into();
+            v4_words[12] = 222;
+            // Row 2: 192.168.1.5:7890 LISTEN pid=333 (non-loopback, ignored)
+            v4_words[13] = MIB_TCP_STATE_LISTEN.0 as u32;
+            v4_words[14] = u32::from_ne_bytes([192, 168, 1, 5]);
+            v4_words[15] = port.to_be().into();
+            v4_words[18] = 333;
+            assert_eq!(listener_pids_v4(&v4_words, port), vec![111, 222]);
+            assert!(listener_pids_v4(&v4_words, 7891).is_empty());
+
+            // Wrong state ignored
+            v4_words[1] = MIB_TCP_STATE_ESTAB.0 as u32;
+            assert_eq!(listener_pids_v4(&v4_words, port), vec![222]);
+
+            // MIB_TCP6ROW_OWNER_PID = 14 u32 words:
+            // [0..4] localAddr, [4] localScope, [5] localPort, [6..10] remoteAddr, [10] remoteScope, [11] remotePort, [12] state, [13] pid
+            let mut v6_words = [0u32; 15];
+            v6_words[0] = 1;
+            v6_words[4] = 1u32.to_be(); // ::1
+            v6_words[6] = port.to_be().into();
+            v6_words[13] = MIB_TCP_STATE_LISTEN.0 as u32;
+            v6_words[14] = 444;
+            assert_eq!(listener_pids_v6(&v6_words, port), vec![444]);
+            assert!(listener_pids_v6(&v6_words, 1234).is_empty());
+        }
+
+        #[test]
+        fn live_loopback_listener_finds_current_process() {
+            let self_pid = std::process::id();
+            for addr in ["127.0.0.1:0", "[::1]:0"] {
+                let listener = std::net::TcpListener::bind(addr).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let pids = lookup_tcp_listener_pids(port);
+                assert!(
+                    pids.contains(&self_pid),
+                    "expected self pid {self_pid} in {pids:?} for {addr} (port {port})"
+                );
             }
         }
     }

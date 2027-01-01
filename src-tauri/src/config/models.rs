@@ -433,17 +433,11 @@ fn default_true() -> bool {
     true
 }
 
-fn default_bridge_port() -> u16 {
-    18081
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NetworkSettings {
     pub proxy_host: String,
     pub proxy_port: u16,
-    #[serde(default = "default_bridge_port")]
-    pub bridge_port: u16,
     pub manage_system_proxy: bool,
     pub https_filtering: bool,
     pub https_exclusions: Vec<String>,
@@ -452,6 +446,8 @@ pub struct NetworkSettings {
     pub https_browsers_only: bool,
     #[serde(default = "default_true")]
     pub use_builtin_https_exclusions: bool,
+    #[serde(default = "default_true")]
+    pub web_assistant_enabled: bool,
     #[serde(default)]
     pub wfp_block_quic: bool,
     #[serde(default)]
@@ -463,7 +459,6 @@ impl Default for NetworkSettings {
         Self {
             proxy_host: "127.0.0.1".into(),
             proxy_port: 18080,
-            bridge_port: 18081,
             manage_system_proxy: true,
             https_filtering: true,
             https_exclusions: vec![
@@ -480,6 +475,7 @@ impl Default for NetworkSettings {
             bypass_pinned_certs: true,
             https_browsers_only: true,
             use_builtin_https_exclusions: true,
+            web_assistant_enabled: true,
             wfp_block_quic: false,
             wfp_block_dns_bypass: false,
         }
@@ -494,6 +490,8 @@ pub struct ManagedApp {
     pub display_name: String,
     pub filter_traffic: bool,
     pub filter_https: bool,
+    #[serde(default)]
+    pub block_outbound: bool,
     pub last_seen_ms: i64,
     pub requests_count: u64,
     pub blocked_count: u64,

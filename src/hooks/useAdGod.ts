@@ -5,6 +5,7 @@ import type {
   AppSettings,
   BrowsingSecuritySettings,
   CertStatus,
+  ConfigImportResult,
   DashboardSnapshot,
   DnsServerPreset,
   DnsSettings,
@@ -129,10 +130,6 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     });
 
     register<boolean>("settings-synced", () => {
-      refreshDashboard();
-    });
-
-    register<boolean>("extension-clients-changed", () => {
       refreshDashboard();
     });
 
@@ -418,10 +415,14 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
 
   const updateNetwork = useCallback(
     async (network: NetworkSettings) => {
-      const snap = await invoke<DashboardSnapshot>("update_network_settings", { network });
-      setDashboard(snap);
+      try {
+        const snap = await invoke<DashboardSnapshot>("update_network_settings", { network });
+        setDashboard(snap);
+      } catch (e) {
+        pushToast(String(e), "err");
+      }
     },
-    []
+    [pushToast]
   );
 
   const emergencyResetProxy = useCallback(async () => {
@@ -474,22 +475,51 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   );
 
   const updateAppFiltering = useCallback(
-    async (exeName: string, exePath: string, filterTraffic: boolean, filterHttps: boolean) => {
-      const list = await invoke<ManagedApp[]>("update_app_filtering", {
-        exeName,
-        exePath,
-        filterTraffic,
-        filterHttps,
-      });
-      setApps(list);
+    async (
+      exeName: string,
+      exePath: string,
+      filterTraffic: boolean,
+      filterHttps: boolean,
+      blockOutbound: boolean
+    ) => {
+      try {
+        const list = await invoke<ManagedApp[]>("update_app_filtering", {
+          exeName,
+          exePath,
+          filterTraffic,
+          filterHttps,
+          blockOutbound,
+        });
+        setApps(list);
+        await refreshDashboard();
+      } catch (e) {
+        pushToast(String(e), "err");
+      }
     },
-    []
+    [pushToast, refreshDashboard]
   );
 
-  const removeManagedApp = useCallback(async (exeName: string) => {
-    const list = await invoke<ManagedApp[]>("remove_managed_app", { exeName });
-    setApps(list);
-  }, []);
+  const removeManagedApp = useCallback(
+    async (exeName: string) => {
+      try {
+        const list = await invoke<ManagedApp[]>("remove_managed_app", { exeName });
+        setApps(list);
+        await refreshDashboard();
+      } catch (e) {
+        pushToast(String(e), "err");
+      }
+    },
+    [pushToast, refreshDashboard]
+  );
+
+  const restartAsAdmin = useCallback(async () => {
+    try {
+      await invoke("restart_as_admin");
+      pushToast("正在以管理员身份重启 AdGod...", "info");
+    } catch (e) {
+      pushToast(String(e), "err");
+    }
+  }, [pushToast]);
 
   const toggleExtension = useCallback(
     async (id: string, enabled: boolean) => {
@@ -550,15 +580,33 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     pushToast("统计数据已清空", "ok");
   }, [pushToast, refreshDashboard]);
 
-  const openLocalPath = useCallback(
-    async (path: string, selectFile = false) => {
+  const exportConfigBackup = useCallback(
+    async (targetPath: string) => {
       try {
-        await invoke("open_local_path", { path, selectFile });
+        await invoke("export_config_backup", { targetPath });
+        pushToast(`配置备份已导出至 ${targetPath}`, "ok");
       } catch (e) {
         pushToast(String(e), "err");
       }
     },
     [pushToast]
+  );
+
+  const importConfigBackup = useCallback(
+    async (sourcePath: string) => {
+      try {
+        const res = await invoke<ConfigImportResult>("import_config_backup", { sourcePath });
+        setDashboard(res.snapshot);
+        await refreshApps();
+        pushToast(
+          `配置已导入（${res.userRulesCount} 条规则、${res.allowlistCount} 条白名单、${res.appsCount} 个应用），旧配置已自动备份`,
+          "ok"
+        );
+      } catch (e) {
+        pushToast(String(e), "err");
+      }
+    },
+    [pushToast, refreshApps]
   );
 
   const exportDiagnostics = useCallback(
@@ -628,7 +676,9 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     clearLogs,
     getStatistics,
     clearStatistics,
-    openLocalPath,
+    exportConfigBackup,
+    importConfigBackup,
     exportDiagnostics,
+    restartAsAdmin,
   };
 }

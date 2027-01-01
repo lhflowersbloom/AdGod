@@ -116,13 +116,13 @@ export interface BrowsingSecuritySettings {
 export interface NetworkSettings {
   proxyHost: string;
   proxyPort: number;
-  bridgePort: number;
   manageSystemProxy: boolean;
   httpsFiltering: boolean;
   httpsExclusions: string[];
   bypassPinnedCerts: boolean;
   httpsBrowsersOnly: boolean;
   useBuiltinHttpsExclusions: boolean;
+  webAssistantEnabled?: boolean;
   wfpBlockQuic?: boolean;
   wfpBlockDnsBypass?: boolean;
 }
@@ -133,6 +133,7 @@ export interface ManagedApp {
   displayName: string;
   filterTraffic: boolean;
   filterHttps: boolean;
+  blockOutbound?: boolean;
   lastSeenMs: number;
   requestsCount: number;
   blockedCount: number;
@@ -241,31 +242,26 @@ export interface StatisticsBundle {
   domains: DomainStatRow[];
 }
 
-export interface ConnectedExtensionInfo {
-  clientId: string;
-  browser: string;
-  version: string;
-  mode: string;
-  lastSeenMs: number;
-}
-
-export interface ExtensionIntegrationInfo {
-  bridgeRunning: boolean;
-  bridgePort: number;
-  chromeExtPath: string;
-  chromeExtExists: boolean;
-  firefoxXpiPath: string;
-  firefoxXpiExists: boolean;
-  connectedClients: ConnectedExtensionInfo[];
-}
-
 export interface WfpStatus {
   active: boolean;
   ruleCount: number;
   blockQuicActive: boolean;
   blockDnsBypassActive: boolean;
   blockedAppCount: number;
+  exemptedProxyPaths?: string[];
   lastError: string | null;
+}
+
+export interface ConfigImportResult {
+  snapshot: DashboardSnapshot;
+  backupPath: string;
+  subscriptionsCount: number;
+  userRulesCount: number;
+  allowlistCount: number;
+  dnsServersCount: number;
+  httpsExclusionsCount: number;
+  appsCount: number;
+  extensionsCount: number;
 }
 
 export interface DashboardSnapshot {
@@ -276,7 +272,6 @@ export interface DashboardSnapshot {
   certStatus: CertStatus;
   activeSystemProxy: string | null;
   chainedUpstream: string | null;
-  extensionIntegration: ExtensionIntegrationInfo;
   engineLoading: boolean;
   totalAdRules: number;
   totalDnsRules: number;

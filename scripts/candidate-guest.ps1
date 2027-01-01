@@ -1,10 +1,9 @@
-param([ValidateSet('exe','msi','firefox','cleanup')][string]$Mode='exe')
+param([ValidateSet('exe','msi','cleanup')][string]$Mode='exe')
 $ErrorActionPreference='Stop'
 if ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters').VirtualMachineName -ne 'AdGod-Win11') { throw 'Wrong VM' }
 $dir=Join-Path $env:LOCALAPPDATA 'AdGod'
 $data=Join-Path $env:APPDATA 'AdGod\AdGod\data'
 $key='Software\Microsoft\Windows\CurrentVersion\Uninstall'
-$work=Join-Path $env:TEMP 'AdGod-123-lab'
 function Installed($hive) {
     @(Get-ItemProperty "${hive}:\$key\*" | Where-Object DisplayName -eq 'AdGod') | ForEach-Object DisplayVersion
 }
@@ -61,19 +60,12 @@ $cfg.adBlocker.userRules=@($cfg.adBlocker.userRules | Where-Object id -ne 'rc123
 $cfg.network.manageSystemProxy=$false
 $cfg.general.autoUpdateFiltersHours=0
 [IO.File]::WriteAllText("$data\settings.json", ($cfg|ConvertTo-Json -Depth 50))
-$env:FIREFOX_BIN="$work\core\firefox.exe"
-if (!(Test-Path $env:FIREFOX_BIN)) { Expand-Archive "$PSScriptRoot\fx.zip" $work }
-$env:ADGOD_XPI=(Get-ChildItem $dir -Recurse -Filter adgod-firefox.xpi | Select-Object -First 1).FullName
-Check $env:ADGOD_XPI 'dd1ad8a730dda84a54330ca2006f9921eaf692570a6311ba90fd38d84059c6f7'
 $app=Start-Process "$dir\adgod.exe" -PassThru
 try {
     Start-Sleep -Seconds 8
     $app.Refresh()
     if ($app.HasExited -or !$app.MainWindowHandle) { throw 'Window did not open' }
-    Write-Host 'PASS candidate startup and bundled XPI hash'
-    & "$PSScriptRoot\node.exe" "$PSScriptRoot\fx.mjs" --desktop
-    if ($LASTEXITCODE) { throw 'Firefox test failed' }
-    Write-Host 'PASS Firefox desktop sync'
+    Write-Host 'PASS candidate startup'
 } finally {
     if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
 }

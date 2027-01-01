@@ -298,6 +298,7 @@ async function verifySite(cdp, site) {
         };
         return {
           domShieldActive: window.__adgodDomShieldActive === true,
+          assistantMounted: window.__adgodAssistantMounted === true && Boolean(document.getElementById('adgod-assistant-host')),
           cosmeticStylePresent: Boolean(document.getElementById('adgod-cosmetic')),
           scriptletFlagActive: window.__adgodScriptletFlag === true,
           legitAppLoaded: window.__legitAppLoaded === true,
@@ -344,6 +345,7 @@ async function verifySite(cdp, site) {
       expectDomShield: site.expectDomShield !== false,
       expectScriptletFlag: site.expectScriptletFlag === true,
       domShieldActive: d.domShieldActive,
+      assistantMounted: d.assistantMounted,
       cosmeticStylePresent: d.cosmeticStylePresent,
       scriptletFlagActive: d.scriptletFlagActive,
       legitAppLoaded: d.legitAppLoaded,
@@ -465,9 +467,10 @@ async function main() {
 
     for (const r of siteResults) {
       const shieldOk = !r.expectDomShield || r.domShieldActive;
+      const assistantOk = r.assistantMounted === true;
       const styleOk = r.hiddenChecks.length === 0 || r.cosmeticStylePresent;
       const scriptletOk = !r.expectScriptletFlag || r.scriptletFlagActive;
-      if (!shieldOk || !styleOk || !scriptletOk || !r.legitAppLoaded || r.adScriptExecuted) {
+      if (!shieldOk || !assistantOk || !styleOk || !scriptletOk || !r.legitAppLoaded || r.adScriptExecuted) {
         hooksOk = false;
       }
       domAdsExpected += r.hiddenChecks.length;
@@ -522,7 +525,7 @@ async function main() {
       const nbOk = r.blockedNetChecks.filter((c) => c.blocked).length;
       const naOk = r.allowedNetChecks.filter((c) => c.allowed).length;
       console.log(
-        `  ${r.domain}: shield=${r.domShieldActive} style=${r.cosmeticStylePresent} scriptlet=${r.scriptletFlagActive} app=${r.legitAppLoaded} adExec=${r.adScriptExecuted} | domAds=${hOk}/${r.hiddenChecks.length} domLegit=${vOk}/${r.visibleChecks.length} | netBlock=${nbOk}/${r.blockedNetChecks.length} netAllow=${naOk}/${r.allowedNetChecks.length}`,
+        `  ${r.domain}: shield=${r.domShieldActive} asst=${r.assistantMounted} style=${r.cosmeticStylePresent} scriptlet=${r.scriptletFlagActive} app=${r.legitAppLoaded} adExec=${r.adScriptExecuted} | domAds=${hOk}/${r.hiddenChecks.length} domLegit=${vOk}/${r.visibleChecks.length} | netBlock=${nbOk}/${r.blockedNetChecks.length} netAllow=${naOk}/${r.allowedNetChecks.length}`,
       );
     }
 
@@ -532,7 +535,7 @@ async function main() {
         const fpDom = r.visibleChecks.filter((c) => !c.visible);
         const missedNet = r.blockedNetChecks.filter((c) => !c.blocked);
         const fpNet = r.allowedNetChecks.filter((c) => !c.allowed);
-        if (missedDom.length || fpDom.length || missedNet.length || fpNet.length || !r.domShieldActive || !r.cosmeticStylePresent || !r.legitAppLoaded || r.adScriptExecuted) {
+        if (missedDom.length || fpDom.length || missedNet.length || fpNet.length || !r.domShieldActive || !r.assistantMounted || !r.cosmeticStylePresent || !r.legitAppLoaded || r.adScriptExecuted) {
           console.log(`  FAIL ${r.domain}:`, JSON.stringify({ missedDom, fpDom, missedNet, fpNet }));
         }
       }

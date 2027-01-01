@@ -7,7 +7,9 @@ import {
   AppWindow,
   ShieldCheck,
   ShieldBan,
+  ShieldAlert,
   Lock,
+  WifiOff,
   ChevronLeft,
   ChevronRight,
 } from "lucide-react";
@@ -19,25 +21,33 @@ import { FluentToggle } from "../components/FluentToggle";
 interface AppManagementPageProps {
   dict: Dict;
   apps: ManagedApp[];
+  isElevated: boolean;
+  protectionEnabled: boolean;
   onRefresh: () => void;
   onUpdateApp: (
     exeName: string,
     exePath: string,
     filterTraffic: boolean,
-    filterHttps: boolean
+    filterHttps: boolean,
+    blockOutbound: boolean
   ) => void;
   onRemoveApp: (exeName: string) => void;
+  onRestartAsAdmin: () => Promise<void>;
 }
 
 export function AppManagementPage({
   dict,
   apps,
+  isElevated,
+  protectionEnabled,
   onRefresh,
   onUpdateApp,
   onRemoveApp,
+  onRestartAsAdmin,
 }: AppManagementPageProps) {
   const [query, setQuery] = useState("");
   const [selectedExe, setSelectedExe] = useState<string | null>(null);
+  const [restartingAdmin, setRestartingAdmin] = useState(false);
 
   useEffect(() => {
     onRefresh();
@@ -52,7 +62,7 @@ export function AppManagementPage({
       if (typeof selected === "string" && selected) {
         const parts = selected.split(/[/\\]/);
         const exeName = parts[parts.length - 1];
-        onUpdateApp(exeName, selected, true, true);
+        onUpdateApp(exeName, selected, true, true, false);
       }
     } catch {
       // user canceled
@@ -130,7 +140,13 @@ export function AppManagementPage({
             <FluentToggle
               checked={selectedApp.filterTraffic}
               onChange={(v) =>
-                onUpdateApp(selectedApp.exeName, selectedApp.exePath, v, selectedApp.filterHttps)
+                onUpdateApp(
+                  selectedApp.exeName,
+                  selectedApp.exePath,
+                  v,
+                  selectedApp.filterHttps,
+                  Boolean(selectedApp.blockOutbound)
+                )
               }
               ariaLabel={dict.apps.filterTraffic}
             />
@@ -150,9 +166,92 @@ export function AppManagementPage({
               checked={selectedApp.filterHttps}
               disabled={!selectedApp.filterTraffic}
               onChange={(v) =>
-                onUpdateApp(selectedApp.exeName, selectedApp.exePath, selectedApp.filterTraffic, v)
+                onUpdateApp(
+                  selectedApp.exeName,
+                  selectedApp.exePath,
+                  selectedApp.filterTraffic,
+                  v,
+                  Boolean(selectedApp.blockOutbound)
+                )
               }
               ariaLabel={dict.apps.filterHttps}
+            />
+          </div>
+
+          <div className="ag-row" style={{ cursor: "default" }}>
+            <span
+              className="ag-row-icon"
+              style={{
+                color: selectedApp.blockOutbound ? "var(--danger)" : undefined,
+              }}
+            >
+              <WifiOff size={20} />
+            </span>
+            <span className="ag-row-body">
+              <span className="ag-row-title">{dict.apps.blockOutbound}</span>
+              <span className="ag-row-desc" style={{ display: "block" }}>
+                {dict.apps.blockOutboundDesc}
+              </span>
+              {!selectedApp.exePath && (
+                <span
+                  className="ag-row-desc"
+                  style={{ display: "block", color: "var(--warning)", marginTop: 4 }}
+                >
+                  {dict.apps.blockOutboundNoPath}
+                </span>
+              )}
+              {selectedApp.exePath && !isElevated && (
+                <span
+                  className="inline-row"
+                  style={{ gap: 8, marginTop: 6, flexWrap: "wrap" }}
+                >
+                  <span className="ag-row-desc" style={{ color: "var(--warning)" }}>
+                    {dict.apps.blockOutboundNeedAdmin}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={restartingAdmin}
+                    onClick={async () => {
+                      setRestartingAdmin(true);
+                      try {
+                        await onRestartAsAdmin();
+                      } finally {
+                        setRestartingAdmin(false);
+                      }
+                    }}
+                  >
+                    <ShieldAlert size={13} />
+                    {restartingAdmin
+                      ? dict.settings.restartingAsAdmin
+                      : dict.settings.restartAsAdmin}
+                  </button>
+                </span>
+              )}
+              {selectedApp.blockOutbound && !protectionEnabled && (
+                <span
+                  className="ag-row-desc"
+                  style={{ display: "block", color: "var(--warning)", marginTop: 4 }}
+                >
+                  {dict.apps.blockOutboundPausedHint}
+                </span>
+              )}
+            </span>
+            <FluentToggle
+              checked={Boolean(selectedApp.blockOutbound)}
+              disabled={
+                !selectedApp.blockOutbound && (!isElevated || !selectedApp.exePath)
+              }
+              onChange={(v) =>
+                onUpdateApp(
+                  selectedApp.exeName,
+                  selectedApp.exePath,
+                  selectedApp.filterTraffic,
+                  selectedApp.filterHttps,
+                  v
+                )
+              }
+              ariaLabel={dict.apps.blockOutbound}
             />
           </div>
 
@@ -247,8 +346,16 @@ export function AppManagementPage({
                     width: 36,
                     height: 36,
                     borderRadius: 10,
-                    background: app.filterTraffic ? "var(--accent-soft)" : "var(--warning-soft)",
-                    color: app.filterTraffic ? "var(--accent)" : "var(--warning)",
+                    background: app.blockOutbound
+                      ? "var(--danger-soft)"
+                      : app.filterTraffic
+                      ? "var(--accent-soft)"
+                      : "var(--warning-soft)",
+                    color: app.blockOutbound
+                      ? "var(--danger)"
+                      : app.filterTraffic
+                      ? "var(--accent)"
+                      : "var(--warning)",
                     fontWeight: 700,
                     fontSize: 15,
                     display: "grid",
@@ -268,12 +375,29 @@ export function AppManagementPage({
                       {app.exeName}
                     </span>
                   </div>
-                  <div className="ag-row-desc" style={{ color: app.filterTraffic ? "var(--text-secondary)" : "var(--warning)" }}>
-                    {app.filterTraffic ? dict.apps.routed : dict.apps.bypassed} · {app.requestsCount}{" "}
-                    {dict.apps.requests} · {app.blockedCount} {dict.apps.blocked}
+                  <div
+                    className="ag-row-desc"
+                    style={{
+                      color: app.blockOutbound
+                        ? "var(--danger)"
+                        : app.filterTraffic
+                        ? "var(--text-secondary)"
+                        : "var(--warning)",
+                    }}
+                  >
+                    {app.blockOutbound
+                      ? dict.apps.outboundBlocked
+                      : app.filterTraffic
+                      ? dict.apps.routed
+                      : dict.apps.bypassed}{" "}
+                    · {app.requestsCount} {dict.apps.requests} · {app.blockedCount}{" "}
+                    {dict.apps.blocked}
                   </div>
                 </div>
                 <div className="inline-row" style={{ gap: 8 }}>
+                  {app.blockOutbound && (
+                    <WifiOff size={16} style={{ color: "var(--danger)" }} />
+                  )}
                   <ShieldCheck
                     size={16}
                     style={{ color: app.filterTraffic ? "var(--accent)" : "var(--text-muted)", opacity: app.filterTraffic ? 1 : 0.35 }}

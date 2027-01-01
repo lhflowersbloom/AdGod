@@ -333,6 +333,31 @@ impl ProxyServer {
         let cfg = self.ctx.settings.load_full();
         let (company, category) = lookup_company_owned(&target_host);
 
+        if self.ctx.is_app_outbound_blocked(&proc_info) {
+            self.ctx.record_app_seen(&proc_info, true);
+            self.ctx.log_bus.push(FilterLogEvent::new(
+                "SOCKS5",
+                "CONNECT",
+                format!("socks5://{target_host}:{target_port}"),
+                &target_host,
+                "tunnel",
+                LogStatus::Blocked,
+                Some(403),
+                &proc_info.exe_name,
+                &company,
+                &category,
+                Some("App Outbound Firewall (WFP)".to_string()),
+                Some("应用防火墙".to_string()),
+                vec![],
+                0,
+                start.elapsed().as_millis() as u64,
+            ));
+            let _ = stream
+                .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return;
+        }
+
         if cfg.protection_enabled && filter_traffic {
             if let Some(rule) = self.ctx.dns.is_domain_blocked(&target_host) {
                 self.ctx.record_app_seen(&proc_info, true);
@@ -470,6 +495,31 @@ impl ProxyServer {
         let cfg = self.ctx.settings.load_full();
         let protection_on = cfg.protection_enabled && filter_traffic;
         let (company, category) = lookup_company_owned(&target_host);
+
+        if self.ctx.is_app_outbound_blocked(&proc_info) {
+            self.ctx.record_app_seen(&proc_info, true);
+            self.ctx.log_bus.push(FilterLogEvent::new(
+                proto_label,
+                "UPGRADE",
+                &full_url,
+                &target_host,
+                "websocket",
+                LogStatus::Blocked,
+                Some(403),
+                &proc_info.exe_name,
+                &company,
+                &category,
+                Some("App Outbound Firewall (WFP)".to_string()),
+                Some("应用防火墙".to_string()),
+                vec![],
+                0,
+                start.elapsed().as_millis() as u64,
+            ));
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(full_body(Bytes::from_static(b"Blocked by AdGod app firewall")))
+                .unwrap();
+        }
 
         if protection_on
             && cfg.browsing_security.enabled
@@ -775,6 +825,31 @@ impl ProxyServer {
         let cfg = self.ctx.settings.load_full();
         let protection_on = cfg.protection_enabled && filter_traffic;
         let (company, category) = lookup_company_owned(&target_host);
+
+        if self.ctx.is_app_outbound_blocked(&proc_info) {
+            self.ctx.record_app_seen(&proc_info, true);
+            self.ctx.log_bus.push(FilterLogEvent::new(
+                "HTTPS",
+                "CONNECT",
+                format!("https://{target_host}:{target_port}"),
+                &target_host,
+                "tunnel",
+                LogStatus::Blocked,
+                Some(403),
+                &proc_info.exe_name,
+                &company,
+                &category,
+                Some("App Outbound Firewall (WFP)".to_string()),
+                Some("应用防火墙".to_string()),
+                vec![],
+                0,
+                start.elapsed().as_millis() as u64,
+            ));
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(full_body(Bytes::from_static(b"Blocked by AdGod app firewall")))
+                .unwrap();
+        }
 
         // A non-elevated proxy may not be able to identify an elevated curl.
         // Only use the CONNECT hint for unknown clients, never to grant access

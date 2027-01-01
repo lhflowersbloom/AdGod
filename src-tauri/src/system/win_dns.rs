@@ -25,28 +25,7 @@ struct DnsAdapterBackup {
 }
 
 pub fn is_elevated() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let out = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if let Ok(o) = out {
-            return String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .eq_ignore_ascii_case("true");
-        }
-        false
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
+    super::win_elevation::is_elevated()
 }
 
 #[cfg(windows)]

@@ -1,9 +1,7 @@
-pub mod bridge;
 pub mod commands;
 pub mod config;
 pub mod dns;
 pub mod engine;
-pub mod native_bridge;
 pub mod proxy;
 pub mod state;
 pub mod system;
@@ -71,11 +69,9 @@ pub fn run() {
         }
         return;
     }
-    if std::env::args().any(|arg| arg == "--native-messaging-host")
-        || native_bridge::is_native_host_invocation()
-    {
-        native_bridge::run_native_host();
-        return;
+    #[cfg(windows)]
+    if let Some(pid) = system::win_elevation::parse_wait_pid_from_args() {
+        system::win_elevation::wait_for_process_exit(pid, Duration::from_secs(10));
     }
     // Install the rustls ring provider before any TLS operation.
     install_crypto_provider();
@@ -109,10 +105,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(move |app| {
+            proxy::assistant::register_app_handle(app.handle().clone());
             // Only the primary instance may recover a previous session.
             win_proxy::recover_stale_proxy_on_startup(&state_for_setup.data_dir);
             state_for_setup.reconcile_system_dns();
-            native_bridge::register_native_host(&state_for_setup.data_dir);
             // 1. Setup Windows 11 Mica & DWM rounded corners
             if let Some(win) = app.get_webview_window("main") {
                 let settings = state_for_setup.snapshot_settings();
@@ -229,32 +225,10 @@ pub fn run() {
             // 3. Compile downloaded external filter lists in background right after window opens
             state_for_setup.spawn_background_adblock_load(Some(app.handle().clone()));
 
-            // 4. Start local HTTP/HTTPS proxy, local DNS server & extension Bridge API on startup
+            // 4. Start local HTTP/HTTPS proxy & local DNS server on startup
             let startup_state = state_for_setup.clone();
-            let app_handle_for_bridge = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let cfg = startup_state.snapshot_settings();
-                if let Err(err) = startup_state
-                    .bridge
-                    .ensure_started(
-                        cfg.network.bridge_port,
-                        startup_state.clone(),
-                        Some(app_handle_for_bridge),
-                    )
-                    .await
-                {
-                    tracing::warn!("Startup desktop bridge bind failed: {err}");
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    let pipe_state = startup_state.clone();
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(err) = crate::native_bridge::start_pipe_server(pipe_state).await
-                        {
-                            tracing::warn!("Native messaging pipe stopped: {err}");
-                        }
-                    });
-                }
                 if cfg.dns.enabled {
                     startup_state.dns.start_listener(cfg.dns.listen_port).await;
                 }
@@ -278,14 +252,8 @@ pub fn run() {
                         tracing::error!("Startup proxy bind failed: {err}");
                     }
                 }
-                let st_wfp = startup_state.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(err) = st_wfp.sync_wfp() {
-                        tracing::warn!("Startup WFP sync skipped: {err}");
-                    }
-                })
-                .await;
                 // Initial anti-conflict local upstream proxy probe (detects Clash/FlClash/v2rayN even in non-system-proxy mode)
+                // Run BEFORE initial WFP sync so the upstream proxy process is immediately exempted.
                 if cfg.outbound_proxy.auto_chain
                     && cfg.outbound_proxy.manual_proxy.trim().is_empty()
                 {
@@ -297,6 +265,13 @@ pub fn run() {
                     .await;
                     startup_state.update_detected_proxy_runtime(detected);
                 }
+                let st_wfp = startup_state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = st_wfp.sync_wfp() {
+                        tracing::warn!("Startup WFP sync skipped: {err}");
+                    }
+                })
+                .await;
             });
 
             // 5. Anti-conflict upstream proxy watcher (every 5s, read-only against Windows registry)
@@ -313,20 +288,34 @@ pub fn run() {
                         let _ = app_watch.emit("settings-synced", true);
                     }
                     let cfg = watch_state.snapshot_settings();
-                    if !cfg.outbound_proxy.auto_chain
-                        || !cfg.outbound_proxy.manual_proxy.trim().is_empty()
+                    let prev_exempted = watch_state.wfp.status().exempted_proxy_paths;
+                    let proxy_changed = if cfg.outbound_proxy.auto_chain
+                        && cfg.outbound_proxy.manual_proxy.trim().is_empty()
                     {
-                        continue;
-                    }
-                    // Windows may select another proxy while the old one remains online.
-                    let next = proxy::outbound::detect_running_local_proxy(
-                        &watch_state.data_dir,
-                        &cfg.network.proxy_host,
-                        cfg.network.proxy_port,
-                    )
-                    .await;
-                    if watch_state.update_detected_proxy_runtime(next) {
-                        let _ = app_watch.emit("settings-synced", true);
+                        // Windows may select another proxy while the old one remains online.
+                        let next = proxy::outbound::detect_running_local_proxy(
+                            &watch_state.data_dir,
+                            &cfg.network.proxy_host,
+                            cfg.network.proxy_port,
+                        )
+                        .await;
+                        watch_state.update_detected_proxy_runtime(next)
+                    } else {
+                        false
+                    };
+                    if proxy_changed || watch_state.wfp.status().active {
+                        let st_wfp = watch_state.clone();
+                        let wfp_changed = tokio::task::spawn_blocking(move || {
+                            st_wfp
+                                .sync_wfp()
+                                .map(|st| st.exempted_proxy_paths != prev_exempted)
+                                .unwrap_or(false)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if proxy_changed || wfp_changed {
+                            let _ = app_watch.emit("settings-synced", true);
+                        }
                     }
                 }
             });
@@ -476,8 +465,10 @@ pub fn run() {
             commands::update_outbound_proxy,
             commands::detect_local_proxy,
             commands::test_upstream_proxy,
-            commands::open_local_path,
+            commands::export_config_backup,
+            commands::import_config_backup,
             commands::export_diagnostics,
+            commands::restart_as_admin,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AdGod application");
@@ -485,7 +476,6 @@ pub fn run() {
     app.run(move |_handle, event| {
         if let RunEvent::Exit = event {
             state_for_exit.wfp.stop();
-            state_for_exit.bridge.stop();
             state_for_exit.proxy.stop();
             let _ = win_proxy::restore_system_proxy(&state_for_exit.data_dir);
             state_for_exit.reconcile_system_dns();

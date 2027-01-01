@@ -9,6 +9,64 @@ pub struct WfpDesiredState {
     pub block_quic: bool,
     pub block_dns_bypass: bool,
     pub blocked_app_paths: Vec<String>,
+    #[serde(default)]
+    pub permitted_app_paths: Vec<String>,
+}
+
+fn is_same_exe_path(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+fn normalize_app_paths(paths: &mut Vec<String>) {
+    paths.retain(|p| !p.trim().is_empty());
+    for p in paths.iter_mut() {
+        *p = p.trim().to_string();
+    }
+    paths.sort_by_key(|p| p.to_ascii_lowercase());
+    paths.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+}
+
+/// Returns `true` when `host` points to the local machine (loopback or wildcard bind).
+pub fn is_loopback_proxy_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_end_matches('.')
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if clean == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        let canonical = ip.to_canonical();
+        return canonical.is_loopback() || canonical.is_unspecified();
+    }
+    false
+}
+
+/// Resolve executable paths of locally listening upstream proxy processes so WFP
+/// never blocks the active upstream proxy's DNS or QUIC/Hysteria2 traffic.
+pub fn resolve_upstream_proxy_exe_paths(cfg: &AppSettings) -> Vec<String> {
+    let Some(target) = crate::proxy::outbound::resolve_active_target(cfg) else {
+        return Vec::new();
+    };
+    if !is_loopback_proxy_host(&target.host) {
+        return Vec::new();
+    }
+    let self_exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut paths: Vec<String> = crate::proxy::process_lookup::lookup_tcp_listener_processes(target.port)
+        .into_iter()
+        .map(|info| info.exe_path)
+        .filter(|p| {
+            !p.trim().is_empty()
+                && !self_exe
+                    .as_deref()
+                    .is_some_and(|me| is_same_exe_path(me, p))
+        })
+        .collect();
+    normalize_app_paths(&mut paths);
+    paths
 }
 
 impl WfpDesiredState {
@@ -22,6 +80,7 @@ impl WfpDesiredState {
     /// - All WFP filters are disabled when global protection is off.
     /// - DNS bypass blocking (UDP/TCP 53 & TCP 853) is only armed when AdGod is actively
     ///   taking over system DNS and bound to port 53.
+    /// - AdGod's own executable path is never added to `blocked_app_paths`.
     pub fn from_settings(cfg: &AppSettings, dns_listening_port: Option<u16>) -> Self {
         if !cfg.protection_enabled {
             return Self::default();
@@ -30,10 +89,26 @@ impl WfpDesiredState {
             && cfg.dns.enabled
             && cfg.dns.system_dns_port53
             && dns_listening_port == Some(53);
+        let self_exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        let mut blocked_app_paths: Vec<String> = cfg
+            .apps
+            .iter()
+            .filter(|a| a.block_outbound && !a.exe_path.trim().is_empty())
+            .map(|a| a.exe_path.trim().to_string())
+            .filter(|p| {
+                !self_exe
+                    .as_deref()
+                    .is_some_and(|me| is_same_exe_path(me, p))
+            })
+            .collect();
+        normalize_app_paths(&mut blocked_app_paths);
         Self {
             block_quic: cfg.network.wfp_block_quic,
             block_dns_bypass,
-            blocked_app_paths: Vec::new(),
+            blocked_app_paths,
+            permitted_app_paths: Vec::new(),
         }
     }
 }
@@ -47,6 +122,8 @@ pub struct WfpStatus {
     pub block_quic_active: bool,
     pub block_dns_bypass_active: bool,
     pub blocked_app_count: usize,
+    #[serde(default)]
+    pub exempted_proxy_paths: Vec<String>,
     pub last_error: Option<String>,
 }
 
@@ -92,10 +169,9 @@ impl WfpController {
     }
 
     pub fn sync(&self, mut desired: WfpDesiredState) -> Result<WfpStatus, String> {
-        // Normalize & deduplicate app paths for idempotent comparisons.
-        desired.blocked_app_paths.retain(|p| !p.trim().is_empty());
-        desired.blocked_app_paths.sort();
-        desired.blocked_app_paths.dedup();
+        // Normalize & deduplicate app paths case-insensitively for idempotent comparisons.
+        normalize_app_paths(&mut desired.blocked_app_paths);
+        normalize_app_paths(&mut desired.permitted_app_paths);
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if desired.is_empty() {
@@ -117,13 +193,14 @@ impl WfpController {
             // Drop any previous dynamic session so rules start from a clean slate.
             inner.session.take();
             match win_impl::apply_dynamic_session(&desired) {
-                Ok((handle, rule_count)) => {
+                Ok((handle, rule_count, exempted_proxy_paths, blocked_app_count)) => {
                     let status = WfpStatus {
                         active: true,
                         rule_count,
                         block_quic_active: desired.block_quic,
                         block_dns_bypass_active: desired.block_dns_bypass,
-                        blocked_app_count: desired.blocked_app_paths.len(),
+                        blocked_app_count,
+                        exempted_proxy_paths,
                         last_error: None,
                     };
                     inner.session = Some(handle);
@@ -139,6 +216,7 @@ impl WfpController {
                         block_quic_active: false,
                         block_dns_bypass_active: false,
                         blocked_app_count: 0,
+                        exempted_proxy_paths: Vec::new(),
                         last_error: Some(err.clone()),
                     };
                     Err(err)
@@ -423,7 +501,7 @@ mod win_impl {
 
     pub(super) fn apply_dynamic_session(
         desired: &WfpDesiredState,
-    ) -> Result<(SendHandle, usize), String> {
+    ) -> Result<(SendHandle, usize, Vec<String>, usize), String> {
         let mut session_name = to_wide_null("AdGod Dynamic WFP Session");
         let session = FWPM_SESSION0 {
             displayData: FWPM_DISPLAY_DATA0 {
@@ -467,8 +545,11 @@ mod win_impl {
         let mut count = 0usize;
 
         // 1. Always permit AdGod itself so upstream DoH/DoT/UDP DNS & HTTP(S) keep working.
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Ok(self_blob) = AppIdBlob::from_path(&exe_path) {
+        let self_exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        if let Some(ref exe_path) = self_exe {
+            if let Ok(self_blob) = AppIdBlob::from_path(Path::new(exe_path)) {
                 let mut conds = [cond_app_id(self_blob.as_ptr())];
                 add_filter(
                     handle.0,
@@ -487,6 +568,37 @@ mod win_impl {
                     &mut conds,
                 )?;
                 count += 2;
+            }
+        }
+
+        // 1b. Permit detected/configured local upstream proxy processes (e.g. Clash/Mihomo/v2rayN)
+        //     so DNS bypass and QUIC blocks never disrupt upstream proxy DNS or QUIC/Hysteria2 nodes.
+        let mut applied_permitted_paths = Vec::new();
+        for path in &desired.permitted_app_paths {
+            let p = Path::new(path);
+            if !p.exists() {
+                continue;
+            }
+            if let Ok(blob) = AppIdBlob::from_path(p) {
+                let mut conds = [cond_app_id(blob.as_ptr())];
+                add_filter(
+                    handle.0,
+                    "AdGod Permit Upstream Proxy V4",
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                    true,
+                    WEIGHT_PERMIT_GLOBAL,
+                    &mut conds,
+                )?;
+                add_filter(
+                    handle.0,
+                    "AdGod Permit Upstream Proxy V6",
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                    true,
+                    WEIGHT_PERMIT_GLOBAL,
+                    &mut conds,
+                )?;
+                count += 2;
+                applied_permitted_paths.push(path.clone());
             }
         }
 
@@ -616,8 +728,21 @@ mod win_impl {
             }
         }
 
-        // 5. Optional per-application outbound block rules (reserved for App Firewall UI).
+        // 5. Optional per-application outbound block rules (App Firewall UI).
+        let mut applied_blocked_count = 0usize;
         for path in &desired.blocked_app_paths {
+            if self_exe
+                .as_deref()
+                .is_some_and(|me| super::is_same_exe_path(me, path))
+            {
+                continue;
+            }
+            if applied_permitted_paths
+                .iter()
+                .any(|perm| super::is_same_exe_path(perm, path))
+            {
+                continue;
+            }
             let p = Path::new(path);
             if !p.exists() {
                 continue;
@@ -641,11 +766,12 @@ mod win_impl {
                     &mut conds,
                 )?;
                 count += 2;
+                applied_blocked_count += 1;
             }
         }
 
         txn.commit()?;
-        Ok((handle, count))
+        Ok((handle, count, applied_permitted_paths, applied_blocked_count))
     }
 }
 
@@ -713,6 +839,75 @@ mod tests {
         assert!(!ctrl.status().active);
     }
 
+    #[test]
+    fn from_settings_includes_blocked_apps_and_respects_protection_flag() {
+        let mut cfg = AppSettings {
+            protection_enabled: true,
+            ..Default::default()
+        };
+        cfg.apps.push(crate::config::models::ManagedApp {
+            exe_name: "telemetry.exe".into(),
+            exe_path: r"C:\Apps\telemetry.exe".into(),
+            display_name: "telemetry".into(),
+            filter_traffic: true,
+            filter_https: false,
+            block_outbound: true,
+            last_seen_ms: 0,
+            requests_count: 0,
+            blocked_count: 0,
+        });
+        cfg.apps.push(crate::config::models::ManagedApp {
+            exe_name: "browser.exe".into(),
+            exe_path: r"C:\Apps\browser.exe".into(),
+            display_name: "browser".into(),
+            filter_traffic: true,
+            filter_https: true,
+            block_outbound: false,
+            last_seen_ms: 0,
+            requests_count: 0,
+            blocked_count: 0,
+        });
+
+        let state = WfpDesiredState::from_settings(&cfg, None);
+        assert_eq!(state.blocked_app_paths, vec![r"C:\Apps\telemetry.exe"]);
+        assert!(!state.is_empty());
+
+        cfg.protection_enabled = false;
+        assert!(WfpDesiredState::from_settings(&cfg, None).is_empty());
+    }
+
+    #[test]
+    fn desired_state_is_empty_ignores_permitted_proxy_paths_only() {
+        let state = WfpDesiredState {
+            block_quic: false,
+            block_dns_bypass: false,
+            blocked_app_paths: Vec::new(),
+            permitted_app_paths: vec![r"C:\Clash\mihomo.exe".into()],
+        };
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn legacy_managed_app_defaults_block_outbound_false() {
+        let legacy = r#"{"exeName":"foo.exe","exePath":"C:\\foo.exe","displayName":"foo","filterTraffic":true,"filterHttps":false,"lastSeenMs":0,"requestsCount":1,"blockedCount":0}"#;
+        let parsed: crate::config::models::ManagedApp = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.block_outbound);
+    }
+
+    #[test]
+    fn is_loopback_proxy_host_recognizes_local_addresses() {
+        assert!(is_loopback_proxy_host("127.0.0.1"));
+        assert!(is_loopback_proxy_host("127.0.0.2"));
+        assert!(is_loopback_proxy_host("localhost"));
+        assert!(is_loopback_proxy_host("LOCALHOST."));
+        assert!(is_loopback_proxy_host("::1"));
+        assert!(is_loopback_proxy_host("[::1]"));
+        assert!(is_loopback_proxy_host("::ffff:127.0.0.1"));
+        assert!(is_loopback_proxy_host("0.0.0.0"));
+        assert!(!is_loopback_proxy_host("192.168.1.2"));
+        assert!(!is_loopback_proxy_host("proxy.example.com"));
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "Requires Administrator privileges to open a live Windows WFP session"]
@@ -723,6 +918,7 @@ mod tests {
                 block_quic: true,
                 block_dns_bypass: false,
                 blocked_app_paths: Vec::new(),
+                permitted_app_paths: Vec::new(),
             })
             .expect("admin WFP smoke test failed");
         assert!(st.active);

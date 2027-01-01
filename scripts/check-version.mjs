@@ -5,7 +5,7 @@ const read = name => readFileSync(name, 'utf8');
 const json = name => JSON.parse(read(name));
 const version = json('package.json').version;
 assert.match(version, /^\d+\.\d+\.\d+$/);
-for (const file of ['package-lock.json', 'extension/manifest.json', 'extension/manifest.firefox.json', 'src-tauri/tauri.conf.json']) {
+for (const file of ['package-lock.json', 'src-tauri/tauri.conf.json']) {
   assert.equal(json(file).version, version, file);
 }
 assert.equal(json('package-lock.json').packages[''].version, version);

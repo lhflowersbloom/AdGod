@@ -26,8 +26,6 @@ jobs:
         with:
           rust: ${{ matrix.check != 'frontend' }}
       - run: npm run build:desktop
-      - if: matrix.check == 'frontend'
-        run: npm run ext:test:sync
       - if: matrix.check == 'rust'
         run: python scripts/runner-space.py tests cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib
       - if: matrix.check == 'rust'

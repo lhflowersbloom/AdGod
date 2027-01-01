@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, Plus, Trash2, X, ShieldCheck, ChevronLeft } from "lucide-react";
+import { Activity, Plus, Trash2, X, ShieldCheck, ShieldAlert, ChevronLeft } from "lucide-react";
 import type { Dict } from "../i18n/zh-CN";
 import type {
   DnsBlockingMode,
@@ -25,6 +25,7 @@ interface DnsProtectionPageProps {
   onClearCache: () => Promise<void>;
   onBindPort53: () => Promise<void>;
   onRestoreDns: () => Promise<void>;
+  onRestartAsAdmin: () => Promise<void>;
   onBack?: () => void;
 }
 
@@ -42,9 +43,11 @@ export function DnsProtectionPage({
   onClearCache,
   onBindPort53,
   onRestoreDns,
+  onRestartAsAdmin,
   onBack,
 }: DnsProtectionPageProps) {
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [restartingAdmin, setRestartingAdmin] = useState(false);
   const [rulesText, setRulesText] = useState(dns.dnsUserRules.join("\n"));
   const [customOpen, setCustomOpen] = useState(false);
   const [cName, setCName] = useState("");
@@ -263,6 +266,26 @@ export function DnsProtectionPage({
               {isElevated ? "Admin" : "Standard User"}
             </span>
             <div className="spacer" />
+            {!isElevated && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={restartingAdmin}
+                onClick={async () => {
+                  setRestartingAdmin(true);
+                  try {
+                    await onRestartAsAdmin();
+                  } finally {
+                    setRestartingAdmin(false);
+                  }
+                }}
+              >
+                <ShieldAlert size={13} />
+                {restartingAdmin
+                  ? dict.settings.restartingAsAdmin
+                  : dict.settings.restartAsAdmin}
+              </button>
+            )}
             {!backupPresent && (
               <button type="button" className="btn btn-sm" onClick={onBindPort53}>
                 {dict.dns.bindPort53}

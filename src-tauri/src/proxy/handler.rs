@@ -4,7 +4,7 @@ use crate::engine::adblock_engine::AdblockManager;
 use crate::engine::browsing_security::BrowsingSecurityEngine;
 use crate::engine::company_db::lookup_company_owned;
 use crate::engine::html_injector::{
-    build_dom_shield_script, decode_body, inject_into_decoded_html, is_html_response,
+    build_dom_shield_script, decode_body, inject_into_decoded_html_with_options, is_html_response,
 };
 use crate::engine::stealth::{
     apply_request_stealth, apply_response_stealth, webrtc_blocker_script,
@@ -316,6 +316,22 @@ impl ProxyContext {
         false
     }
 
+    pub fn is_app_outbound_blocked(&self, proc_info: &ProcessInfo) -> bool {
+        let cfg = self.settings.load();
+        if !cfg.protection_enabled {
+            return false;
+        }
+        let exe_name = proc_info.exe_name.trim();
+        let exe_path = proc_info.exe_path.trim();
+        cfg.apps.iter().any(|app| {
+            app.block_outbound
+                && ((!exe_name.is_empty() && app.exe_name.eq_ignore_ascii_case(exe_name))
+                    || (!exe_path.is_empty()
+                        && !app.exe_path.trim().is_empty()
+                        && app.exe_path.trim().eq_ignore_ascii_case(exe_path)))
+        })
+    }
+
     pub fn app_filtering_flags(&self, proc_info: &ProcessInfo) -> (bool, bool) {
         let cfg = self.settings.load();
         if let Some(app) = cfg
@@ -374,6 +390,7 @@ impl ProxyContext {
                     .to_string(),
                 filter_traffic: true,
                 filter_https: !proc_info.exe_name.eq_ignore_ascii_case("curl.exe"),
+                block_outbound: false,
                 last_seen_ms: now,
                 requests_count: 1,
                 blocked_count: if blocked { 1 } else { 0 },
@@ -598,6 +615,17 @@ pub async fn handle_http_request(
 
     // Handle Browsing Security temporary bypass redirect endpoint
     if let Ok(parsed) = Url::parse(&full_url) {
+        if parsed.path() == crate::proxy::assistant::ASSISTANT_ENDPOINT_PATH {
+            let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+            return crate::proxy::assistant::handle_assistant_request(
+                ctx,
+                method,
+                headers,
+                host,
+                req.into_body(),
+            )
+            .await;
+        }
         if parsed.path() == "/__adgod_bypass" {
             let mut token = None;
             let mut target = None;
@@ -638,6 +666,31 @@ pub async fn handle_http_request(
 
     let (filter_traffic, _) = ctx.app_filtering_flags(&proc_info);
     let cfg_snapshot = ctx.settings.load_full();
+    if ctx.is_app_outbound_blocked(&proc_info) {
+        let dur = start.elapsed().as_millis() as u64;
+        ctx.record_app_seen(&proc_info, true);
+        ctx.log_bus.push(FilterLogEvent::new(
+            &proto_label,
+            method.as_str(),
+            &full_url,
+            &req_host,
+            request_type,
+            LogStatus::Blocked,
+            Some(403),
+            &proc_info.exe_name,
+            &company,
+            &category,
+            Some("App Outbound Firewall (WFP)".to_string()),
+            Some("应用防火墙".to_string()),
+            vec![],
+            0,
+            dur,
+        ));
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(full_body(Bytes::from_static(b"Blocked by AdGod app firewall")))
+            .unwrap();
+    }
     let active = cfg_snapshot.protection_enabled && filter_traffic;
 
     // 1. Browsing Security check
@@ -969,56 +1022,83 @@ pub async fn handle_http_request(
             (None, Some(Box::pin(upstream_stream)))
         };
 
-    // 6. HTML Cosmetic CSS + WebRTC blocker + Userscripts injection
+    // 6. HTML Cosmetic CSS + WebRTC blocker + Userscripts + Built-in Web Assistant injection
     if let Some(body) = final_body.as_mut() {
-        if active && !allowlisted && status == StatusCode::OK && is_html_response(&resp_headers) {
+        let allow_assistant = cfg_snapshot.protection_enabled
+            && cfg_snapshot.network.web_assistant_enabled
+            && request_type == "document"
+            && !req_host.is_empty()
+            && !crate::proxy::outbound::is_lan_or_loopback(&req_host);
+        if ((active && !allowlisted) || allow_assistant)
+            && status == StatusCode::OK
+            && is_html_response(&resp_headers)
+        {
             if let Some(html) = decode_body(&resp_headers, body).and_then(|d| String::from_utf8(d).ok()) {
-                let page_cosmetics = if cfg_snapshot.ad_blocker.enabled {
-                    ctx.adblock
-                        .get_page_cosmetics(&full_url, &req_host, &html)
-                } else {
-                    Default::default()
-                };
-                let selectors = page_cosmetics.css_selectors;
+                let mut selectors = Vec::new();
                 let mut scripts: Vec<(String, String)> = Vec::new();
-                if cfg_snapshot.ad_blocker.enabled {
-                    if !page_cosmetics.injected_script.is_empty() {
-                        scripts.push((
-                            "AdGod Scriptlets".into(),
-                            page_cosmetics.injected_script,
-                        ));
+                if active && !allowlisted {
+                    let page_cosmetics = if cfg_snapshot.ad_blocker.enabled {
+                        ctx.adblock
+                            .get_page_cosmetics(&full_url, &req_host, &html)
+                    } else {
+                        Default::default()
+                    };
+                    selectors = page_cosmetics.css_selectors;
+                    if cfg_snapshot.ad_blocker.enabled {
+                        if !page_cosmetics.injected_script.is_empty() {
+                            scripts.push((
+                                "AdGod Scriptlets".into(),
+                                page_cosmetics.injected_script,
+                            ));
+                        }
+                        if !page_cosmetics.dom_shield_selectors.is_empty() {
+                            scripts.push((
+                                "AdGod DOM Shield".into(),
+                                build_dom_shield_script(&page_cosmetics.dom_shield_selectors),
+                            ));
+                        }
                     }
-                    if !page_cosmetics.dom_shield_selectors.is_empty() {
-                        scripts.push((
-                            "AdGod DOM Shield".into(),
-                            build_dom_shield_script(&page_cosmetics.dom_shield_selectors),
-                        ));
+                    if cfg_snapshot.stealth.enabled && cfg_snapshot.stealth.block_webrtc {
+                        scripts.push(("AdGod WebRTC Guard".into(), webrtc_blocker_script().into()));
+                    }
+                    for s in matching_scripts(&cfg_snapshot.extensions, &full_url) {
+                        scripts.push((s.name.clone(), s.code.clone()));
                     }
                 }
-                if cfg_snapshot.stealth.enabled && cfg_snapshot.stealth.block_webrtc {
-                    scripts.push(("AdGod WebRTC Guard".into(), webrtc_blocker_script().into()));
-                }
-                for s in matching_scripts(&cfg_snapshot.extensions, &full_url) {
-                    scripts.push((s.name.clone(), s.code.clone()));
-                }
-                let script_refs: Vec<(&str, &str)> = scripts
-                    .iter()
-                    .map(|(n, c)| (n.as_str(), c.as_str()))
-                    .collect();
-                let (maybe_body, did_inject) = inject_into_decoded_html(
-                    &mut resp_headers,
-                    html,
-                    &selectors,
-                    "",
-                    &script_refs,
-                );
-                if did_inject {
-                    *body = maybe_body;
-                    stealth_actions.push(format!(
-                        "Injected {} CSS selector(s), {} script(s)",
-                        selectors.len(),
-                        script_refs.len()
+                let mut need_connect_self = false;
+                if allow_assistant && crate::proxy::assistant::is_full_html_document(&html) {
+                    scripts.push((
+                        "AdGod Web Assistant".into(),
+                        crate::proxy::assistant::build_assistant_script(
+                            &ctx,
+                            &req_host,
+                            allowlisted,
+                            &cfg_snapshot.general.language,
+                        ),
                     ));
+                    need_connect_self = true;
+                }
+                if !selectors.is_empty() || !scripts.is_empty() {
+                    let script_refs: Vec<(&str, &str)> = scripts
+                        .iter()
+                        .map(|(n, c)| (n.as_str(), c.as_str()))
+                        .collect();
+                    let (maybe_body, did_inject) = inject_into_decoded_html_with_options(
+                        &mut resp_headers,
+                        html,
+                        &selectors,
+                        "",
+                        &script_refs,
+                        need_connect_self,
+                    );
+                    if did_inject {
+                        *body = maybe_body;
+                        stealth_actions.push(format!(
+                            "Injected {} CSS selector(s), {} script(s)",
+                            selectors.len(),
+                            script_refs.len()
+                        ));
+                    }
                 }
             }
         }

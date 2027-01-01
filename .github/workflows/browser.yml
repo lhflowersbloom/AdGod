@@ -17,15 +17,6 @@ jobs:
       - run: npm run build:desktop
       - run: python scripts/runner-space.py chrome node scripts/verify-mitm-dom.mjs --browser=chrome
       - run: python scripts/runner-space.py edge node scripts/verify-mitm-dom.mjs --browser=edge
-      - name: Firefox initialized filtering
-        run: |
-          $env:FIREFOX_BIN = "$env:ProgramFiles\Mozilla Firefox\firefox.exe"
-          npm run ext:test:runtime:firefox
-      - name: Firefox immediate navigation (known intermittent issue)
-        continue-on-error: true
-        run: |
-          $env:FIREFOX_BIN = "$env:ProgramFiles\Mozilla Firefox\firefox.exe"
-          npm run ext:test:runtime:firefox -- --strict-install
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
