@@ -123,6 +123,8 @@ export interface NetworkSettings {
   bypassPinnedCerts: boolean;
   httpsBrowsersOnly: boolean;
   useBuiltinHttpsExclusions: boolean;
+  wfpBlockQuic?: boolean;
+  wfpBlockDnsBypass?: boolean;
 }
 
 export interface ManagedApp {
@@ -257,9 +259,19 @@ export interface ExtensionIntegrationInfo {
   connectedClients: ConnectedExtensionInfo[];
 }
 
+export interface WfpStatus {
+  active: boolean;
+  ruleCount: number;
+  blockQuicActive: boolean;
+  blockDnsBypassActive: boolean;
+  blockedAppCount: number;
+  lastError: string | null;
+}
+
 export interface DashboardSnapshot {
   dnsListeningPort: number | null;
   dnsBackupPresent: boolean;
+  wfpStatus: WfpStatus;
   settings: AppSettings;
   certStatus: CertStatus;
   activeSystemProxy: string | null;

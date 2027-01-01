@@ -43,6 +43,7 @@ pub struct DashboardSnapshot {
     pub is_elevated: bool,
     pub data_dir: String,
     pub pinned_hosts: Vec<String>,
+    pub wfp_status: crate::system::win_wfp::WfpStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +89,7 @@ fn build_dashboard_snapshot(state: &AppState) -> DashboardSnapshot {
         is_elevated: win_dns::is_elevated(),
         data_dir: state.data_dir.to_string_lossy().to_string(),
         pinned_hosts,
+        wfp_status: state.wfp.status(),
         settings,
     }
 }
@@ -192,6 +194,14 @@ pub async fn toggle_protection_shared(
         return Err(err);
     }
 
+    let st_wfp = st.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = st_wfp.sync_wfp() {
+            tracing::warn!("WFP sync skipped on protection toggle: {err}");
+        }
+    })
+    .await;
+
     crate::update_tray_visual(app, saved.protection_enabled);
     let _ = app.emit("protection-changed", saved.protection_enabled);
     Ok(saved)
@@ -240,6 +250,7 @@ pub async fn emergency_reset_proxy(
 ) -> Result<DashboardSnapshot, String> {
     let st = state.inner().clone();
     let (saved, snap) = run_blocking(move || {
+        st.wfp.stop();
         win_proxy::force_reset_system_proxy(&st.data_dir)?;
         let mut cfg = st.snapshot_settings();
         cfg.protection_enabled = false;
@@ -780,6 +791,12 @@ pub async fn update_dns_settings(
     if !enabled {
         state.dns.stop_listener();
     }
+    let st_wfp = state.inner().clone();
+    let _ = run_blocking(move || {
+        let _ = st_wfp.sync_wfp();
+        Ok(())
+    })
+    .await;
     build_dashboard_snapshot_async(state.inner()).await
 }
 
@@ -885,6 +902,9 @@ pub async fn apply_system_dns_port53(
                 .map_err(|e| format!("{err}；恢复 DNS 失败：{e}"))?;
             return Err(err);
         }
+        if let Err(err) = st_save.sync_wfp() {
+            tracing::warn!("WFP sync skipped after applying system DNS: {err}");
+        }
         Ok(build_dashboard_snapshot(&st_save))
     })
     .await;
@@ -914,6 +934,12 @@ pub async fn restore_system_dns(state: State<'_, AppState>) -> Result<DashboardS
     })
     .await?;
     state.dns.start_listener(saved.dns.listen_port).await;
+    let st_wfp = state.inner().clone();
+    let _ = run_blocking(move || {
+        let _ = st_wfp.sync_wfp();
+        Ok(())
+    })
+    .await;
     build_dashboard_snapshot_async(state.inner()).await
 }
 
@@ -979,6 +1005,11 @@ pub async fn update_network_settings(
     network: NetworkSettings,
 ) -> Result<DashboardSnapshot, String> {
     let prev = state.snapshot_settings().network;
+    let enabling_wfp = (!prev.wfp_block_quic && network.wfp_block_quic)
+        || (!prev.wfp_block_dns_bypass && network.wfp_block_dns_bypass);
+    if enabling_wfp && !win_dns::is_elevated() {
+        return Err("启用 Windows WFP 内核级过滤需要管理员权限，请右键以管理员身份运行 AdGod。".into());
+    }
     let mut cfg = state.snapshot_settings();
     let moved = prev.proxy_port != network.proxy_port || prev.proxy_host != network.proxy_host;
     if moved {
@@ -1046,6 +1077,31 @@ pub async fn update_network_settings(
             .bridge
             .ensure_started(saved.network.bridge_port, state.inner().clone(), Some(app))
             .await?;
+    }
+    let st_wfp = state.inner().clone();
+    let prev_wfp_quic = prev.wfp_block_quic;
+    let prev_wfp_dns = prev.wfp_block_dns_bypass;
+    let next_wfp_quic = saved.network.wfp_block_quic;
+    let next_wfp_dns = saved.network.wfp_block_dns_bypass;
+    let wfp_res = run_blocking(move || {
+        st_wfp.sync_wfp().map(|_| ())
+    })
+    .await;
+    if let Err(err) = wfp_res {
+        if (!prev_wfp_quic && next_wfp_quic) || (!prev_wfp_dns && next_wfp_dns) {
+            let st_rb = state.inner().clone();
+            let _ = run_blocking(move || {
+                let mut rb = st_rb.snapshot_settings();
+                rb.network.wfp_block_quic = prev_wfp_quic;
+                rb.network.wfp_block_dns_bypass = prev_wfp_dns;
+                let _ = st_rb.save_light(rb, false);
+                let _ = st_rb.sync_wfp();
+                Ok(())
+            })
+            .await;
+            return Err(err);
+        }
+        tracing::warn!("WFP sync skipped after network settings update: {err}");
     }
     build_dashboard_snapshot_async(state.inner()).await
 }
@@ -1516,6 +1572,7 @@ mod tests {
             connected_extensions: Arc::new(DashMap::new()),
             filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             settings_write: Default::default(),
+            wfp: crate::system::win_wfp::WfpController::new(),
             log_bus,
             stats_db,
         };

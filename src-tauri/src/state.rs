@@ -33,6 +33,7 @@ pub struct AppState {
     pub connected_extensions: Arc<DashMap<String, ConnectedExtensionInfo>>,
     pub filter_update_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) settings_write: Arc<std::sync::Mutex<()>>,
+    pub wfp: crate::system::win_wfp::WfpController,
     pub log_bus: LogBus,
     pub stats_db: StatsDb,
 }
@@ -147,6 +148,7 @@ impl AppState {
             connected_extensions,
             filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             settings_write: Default::default(),
+            wfp: crate::system::win_wfp::WfpController::new(),
             log_bus,
             stats_db,
         })
@@ -262,6 +264,13 @@ impl AppState {
 
     pub fn snapshot_settings(&self) -> AppSettings {
         self.settings.load().as_ref().clone()
+    }
+
+    pub fn sync_wfp(&self) -> Result<crate::system::win_wfp::WfpStatus, String> {
+        let cfg = self.snapshot_settings();
+        let desired =
+            crate::system::win_wfp::WfpDesiredState::from_settings(&cfg, self.dns.listening_port());
+        self.wfp.sync(desired)
     }
 
     pub fn is_engine_loading(&self) -> bool {
@@ -534,6 +543,7 @@ mod tests {
             connected_extensions: Arc::new(DashMap::new()),
             filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             settings_write: Default::default(),
+            wfp: crate::system::win_wfp::WfpController::new(),
             log_bus,
             stats_db,
         };

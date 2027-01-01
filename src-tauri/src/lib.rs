@@ -217,6 +217,7 @@ pub fn run() {
                     }
                     "quit" => {
                         let st = app.state::<AppState>();
+                        st.wfp.stop();
                         st.stats_db.flush_pending_force();
                         let _ = win_proxy::restore_system_proxy(&st.data_dir);
                         app.exit(0);
@@ -277,6 +278,13 @@ pub fn run() {
                         tracing::error!("Startup proxy bind failed: {err}");
                     }
                 }
+                let st_wfp = startup_state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = st_wfp.sync_wfp() {
+                        tracing::warn!("Startup WFP sync skipped: {err}");
+                    }
+                })
+                .await;
                 // Initial anti-conflict local upstream proxy probe (detects Clash/FlClash/v2rayN even in non-system-proxy mode)
                 if cfg.outbound_proxy.auto_chain
                     && cfg.outbound_proxy.manual_proxy.trim().is_empty()
@@ -476,6 +484,7 @@ pub fn run() {
 
     app.run(move |_handle, event| {
         if let RunEvent::Exit = event {
+            state_for_exit.wfp.stop();
             state_for_exit.bridge.stop();
             state_for_exit.proxy.stop();
             let _ = win_proxy::restore_system_proxy(&state_for_exit.data_dir);

@@ -452,6 +452,10 @@ pub struct NetworkSettings {
     pub https_browsers_only: bool,
     #[serde(default = "default_true")]
     pub use_builtin_https_exclusions: bool,
+    #[serde(default)]
+    pub wfp_block_quic: bool,
+    #[serde(default)]
+    pub wfp_block_dns_bypass: bool,
 }
 
 impl Default for NetworkSettings {
@@ -476,6 +480,8 @@ impl Default for NetworkSettings {
             bypass_pinned_certs: true,
             https_browsers_only: true,
             use_builtin_https_exclusions: true,
+            wfp_block_quic: false,
+            wfp_block_dns_bypass: false,
         }
     }
 }

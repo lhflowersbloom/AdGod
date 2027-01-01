@@ -932,6 +932,7 @@ mod tests {
             connected_extensions: Arc::new(DashMap::new()),
             filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             settings_write: Default::default(),
+            wfp: crate::system::win_wfp::WfpController::new(),
             log_bus,
             stats_db,
         };

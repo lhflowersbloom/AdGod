@@ -517,6 +517,101 @@ export function SettingsPage({
             />
           </div>
 
+          <div className="card">
+            <div className="inline-row" style={{ marginBottom: 10 }}>
+              <span
+                className="metric-icon-box"
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 10,
+                  background: snapshot.wfpStatus?.active ? "var(--accent-soft)" : "var(--bg-hover)",
+                  color: snapshot.wfpStatus?.active ? "var(--accent)" : "var(--text-muted)",
+                }}
+              >
+                <ShieldCheck size={18} />
+              </span>
+              <div style={{ flex: 1 }}>
+                <div className="row-title">{dict.settings.wfpTitle}</div>
+                <div className="row-desc">{dict.settings.wfpSubtitle}</div>
+              </div>
+              <span
+                className="mono"
+                style={{
+                  fontSize: 11.5,
+                  padding: "3px 8px",
+                  borderRadius: 999,
+                  background: snapshot.wfpStatus?.active
+                    ? "var(--accent-soft)"
+                    : !snapshot.isElevated
+                    ? "var(--warning-soft)"
+                    : "var(--bg-hover)",
+                  color: snapshot.wfpStatus?.active
+                    ? "var(--accent)"
+                    : !snapshot.isElevated
+                    ? "var(--warning)"
+                    : "var(--text-muted)",
+                }}
+              >
+                {snapshot.wfpStatus?.active
+                  ? dict.settings.wfpActive.replace("{n}", String(snapshot.wfpStatus.ruleCount))
+                  : !snapshot.isElevated
+                  ? dict.settings.wfpNeedAdmin
+                  : dict.settings.wfpInactive}
+              </span>
+            </div>
+
+            <div className="stack-sm">
+              <div className="inline-row" style={{ padding: "4px 0" }}>
+                <div style={{ flex: 1 }}>
+                  <div className="row-title" style={{ fontSize: 13 }}>
+                    {dict.settings.wfpBlockQuic}
+                  </div>
+                  <div className="row-desc">{dict.settings.wfpBlockQuicDesc}</div>
+                </div>
+                <FluentToggle
+                  checked={Boolean(settings.network.wfpBlockQuic)}
+                  onChange={(v) => onUpdateNetwork({ ...settings.network, wfpBlockQuic: v })}
+                  ariaLabel={dict.settings.wfpBlockQuic}
+                />
+              </div>
+
+              <div className="inline-row" style={{ padding: "4px 0" }}>
+                <div style={{ flex: 1 }}>
+                  <div className="row-title" style={{ fontSize: 13 }}>
+                    {dict.settings.wfpBlockDnsBypass}
+                  </div>
+                  <div className="row-desc">{dict.settings.wfpBlockDnsBypassDesc}</div>
+                  {settings.network.wfpBlockDnsBypass && snapshot.dnsListeningPort !== 53 && (
+                    <div
+                      className="row-desc"
+                      style={{ color: "var(--warning)", marginTop: 4 }}
+                    >
+                      {dict.settings.wfpDnsPort53Hint}
+                    </div>
+                  )}
+                </div>
+                <FluentToggle
+                  checked={Boolean(settings.network.wfpBlockDnsBypass)}
+                  onChange={(v) =>
+                    onUpdateNetwork({ ...settings.network, wfpBlockDnsBypass: v })
+                  }
+                  ariaLabel={dict.settings.wfpBlockDnsBypass}
+                />
+              </div>
+
+              {snapshot.wfpStatus?.lastError && (
+                <div className="row-desc" style={{ color: "var(--danger, var(--warning))" }}>
+                  {snapshot.wfpStatus.lastError}
+                </div>
+              )}
+
+              <div className="row-desc" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                {dict.settings.wfpDynamicHint}
+              </div>
+            </div>
+          </div>
+
           <div className="card-row">
             <div className="row-title">{dict.settings.bypassPinned}</div>
             <FluentToggle
