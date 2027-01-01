@@ -31,6 +31,10 @@ jobs:
       - if: matrix.check == 'rust'
         run: python scripts/runner-space.py tests cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib
       - if: matrix.check == 'rust'
+        shell: powershell
+        run: ./src-tauri/tests/dns_config.tests.ps1
+      - if: matrix.check == 'rust'
+        shell: pwsh
         run: ./src-tauri/tests/dns_config.tests.ps1
       - if: matrix.check == 'clippy'
         run: python scripts/runner-space.py clippy cargo clippy --manifest-path src-tauri/Cargo.toml --locked --offline --all-targets -- -D warnings

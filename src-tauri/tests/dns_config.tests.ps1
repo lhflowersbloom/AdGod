@@ -8,7 +8,8 @@ $adapterGuids = @{}
 $state = @{}
 $failKey = $null
 function Get-NetAdapter {
-    param($InterfaceIndex)
+    # ConvertFrom-Json yields Int64 on PowerShell 7; mock keys are Int32.
+    param([int]$InterfaceIndex)
     if ($adapterGuids.ContainsKey($InterfaceIndex)) {
         [pscustomobject]@{InterfaceGuid=$adapterGuids[$InterfaceIndex]}
     }
