@@ -1,8 +1,13 @@
-# AdGod
+# AdGod Desktop
 
 Windows 广告过滤与隐私防护工具。桌面端通过本地代理和 DNS 过滤请求，浏览器扩展负责隐藏页面广告、选择元素和管理站点规则。两者可以独立使用，也可以同步用户规则和白名单。
 
-**[下载最新版](https://github.com/lhflowersbloom/AdGod/releases/latest) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/lhflowersbloom/AdGod/issues)**
+- **专注 Windows 桌面端性能与长期稳定性**：353k 真实订阅规则二进制快照缓存与低内存模式、无锁配置读取、独立 SQLite 批量预聚合与历史压缩。
+- **完整协议与页面拦截**：支持客户端 HTTP/2（`h2`）与 WebSocket（`ws://` / `wss://`）MITM、桌面与扩展对齐的 10 项安全 `+js(...)` Scriptlet、按次 `nonce` CSP 重写与外部订阅 DOM Shield。
+- **崩溃自动恢复与事务安全**：独立 `--proxy-guard` 进程恢复系统代理与 IPv4/IPv6 双栈 DNS，订阅与威胁库更新支持校验、回滚与重启恢复。
+- **标准扩展联动**：通过 Native Messaging Host 与 Chrome / Edge / Firefox 扩展双向同步（MSI 只读安装目录自动同步扩展到用户可写目录）。
+
+**[下载最新版](https://github.com/lhflowersbloom/AdGod-Desktop/releases/latest) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/lhflowersbloom/AdGod-Desktop/issues)**
 
 ## 下载与升级
 
@@ -10,9 +15,9 @@ Windows 广告过滤与隐私防护工具。桌面端通过本地代理和 DNS �
 
 | v1.2.3 下载 | 适用场景 |
 | --- | --- |
-| [EXE 安装程序](https://github.com/lhflowersbloom/AdGod/releases/download/v1.2.3/AdGod_1.2.3_x64-setup.exe) | 为当前用户安装，推荐个人使用 |
-| [MSI 安装包](https://github.com/lhflowersbloom/AdGod/releases/download/v1.2.3/AdGod_1.2.3_x64_en-US.msi) | 使用 Windows Installer 进行计算机级安装 |
-| [SHA256SUMS.txt](https://github.com/lhflowersbloom/AdGod/releases/download/v1.2.3/SHA256SUMS.txt) | 用 `Get-FileHash .\文件名 -Algorithm SHA256` 核对下载文件 |
+| [EXE 安装程序](https://github.com/lhflowersbloom/AdGod-Desktop/releases/download/v1.2.3/AdGod_1.2.3_x64-setup.exe) | 为当前用户安装，推荐个人使用 |
+| [MSI 安装包](https://github.com/lhflowersbloom/AdGod-Desktop/releases/download/v1.2.3/AdGod_1.2.3_x64_en-US.msi) | 使用 Windows Installer 进行计算机级安装 |
+| [SHA256SUMS.txt](https://github.com/lhflowersbloom/AdGod-Desktop/releases/download/v1.2.3/SHA256SUMS.txt) | 用 `Get-FileHash .\文件名 -Algorithm SHA256` 核对下载文件 |
 
 本版 EXE 和 MSI 未进行代码签名，Windows 可能提示发布者未知。请从本仓库的 Releases 页面下载并核对校验值。哈希校验只能确认文件一致性，不能验证发布者身份。
 
@@ -72,8 +77,8 @@ msiexec /x ".\AdGod_1.2.3_x64_en-US.msi" DELETEAPPDATA=1
 桌面界面位于 `src/`（React），后端位于 `src-tauri/src/`（Rust、Tauri），扩展源码及打包工具位于 `extension/`。Windows 构建需要 Node.js 20+、npm、Rust stable、Python 3，以及 Visual Studio 2022 Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK。
 
 ```powershell
-git clone https://github.com/lhflowersbloom/AdGod.git
-cd AdGod
+git clone https://github.com/lhflowersbloom/AdGod-Desktop.git
+cd AdGod-Desktop
 npm ci
 npm run ext:build:all
 npm run tauri dev
@@ -93,7 +98,7 @@ npm run tauri build
 
 ## 反馈与致谢
 
-[提交问题](https://github.com/lhflowersbloom/AdGod/issues)时，请附上 AdGod、Windows 和浏览器版本，说明使用的过滤模式、复现步骤及关闭保护后的差异。
+[提交问题](https://github.com/lhflowersbloom/AdGod-Desktop/issues)时，请附上 AdGod、Windows 和浏览器版本，说明使用的过滤模式、复现步骤及关闭保护后的差异。
 
 本项目基于 [IHaveForgetten/AdGod](https://github.com/IHaveForgetten/AdGod) 继续开发，感谢原作者的设计与实现。感谢 OpenCode、GPT-6.3 Astra 和 Antigravity 协助开发与测试。第三方依赖及规则内容遵循各自的许可与使用条款。
 
