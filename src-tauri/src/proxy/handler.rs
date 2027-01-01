@@ -193,6 +193,9 @@ pub struct ProxyContext {
 
 impl ProxyContext {
     pub fn build_direct_client(dns: DnsService) -> reqwest::Client {
+        // Library tests construct the proxy without going through desktop startup.
+        #[cfg(test)]
+        crate::install_crypto_provider();
         struct AdGodResolver(DnsService);
         impl reqwest::dns::Resolve for AdGodResolver {
             fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {

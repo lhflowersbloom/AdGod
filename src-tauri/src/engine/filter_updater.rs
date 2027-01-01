@@ -414,6 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_bounded_utf8_rejects_oversized_content_length_and_chunked_stream() {
+        crate::install_crypto_provider();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 

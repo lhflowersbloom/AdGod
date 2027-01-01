@@ -844,7 +844,7 @@ mod tests {
     }
 
     async fn ask(svc: &DnsService, id: u16) -> Message {
-        let name = if id % 2 == 0 {
+        let name = if id.is_multiple_of(2) {
             "Hot.Example."
         } else {
             "hot.example"

@@ -396,7 +396,7 @@ pub fn run() {
                     tick_count += 1;
                     let stats_revision = stats_db.revision();
                     let current_hour = chrono::Utc::now().timestamp() / 3600;
-                    if tick_count % 14 == 0 && (stats_revision != last_stats_revision || last_stats_key.is_none_or(|(_, hour)| hour != current_hour)) {
+                    if tick_count.is_multiple_of(14) && (stats_revision != last_stats_revision || last_stats_key.is_none_or(|(_, hour)| hour != current_hour)) {
                         let db = stats_db.clone();
                         if let Ok(stats) = tokio::task::spawn_blocking(move || db.query_bundle("24h")).await {
                             let _ = app_emit.emit("stats-tick", &stats);

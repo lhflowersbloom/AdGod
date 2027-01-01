@@ -449,6 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn doh_loopback_reuse_and_fallback_policy() {
+        crate::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut server = DnsSettings::default().servers.remove(0);
         server.protocol = DnsProtocol::Doh;
@@ -495,6 +496,7 @@ mod tests {
 
     #[tokio::test]
     async fn doh_rejects_oversize_before_eof() {
+        crate::install_crypto_provider();
         for chunked in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
