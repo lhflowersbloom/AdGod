@@ -20,30 +20,31 @@ import { ExtensionsPage } from "./pages/ExtensionsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 
 export function App() {
-  const [history, setHistory] = useState<PageId[]>(["home"]);
-  const [historyIdx, setHistoryIdx] = useState(0);
+  const [nav, setNav] = useState<{ entries: PageId[]; index: number }>({
+    entries: ["home"],
+    index: 0,
+  });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const activePage = history[historyIdx];
+  const activePage = nav.entries[nav.index] ?? "home";
 
-  const navigate = useCallback(
-    (page: PageId) => {
-      setHistory((prev) => {
-        if (prev[historyIdx] === page) return prev;
-        const sliced = prev.slice(0, historyIdx + 1);
-        return [...sliced, page];
-      });
-      setHistoryIdx((prev) => prev + 1);
-    },
-    [historyIdx]
-  );
+  const navigate = useCallback((page: PageId) => {
+    setNav((prev) => {
+      if (prev.entries[prev.index] === page) return prev;
+      const entries = [...prev.entries.slice(0, prev.index + 1), page];
+      return { entries, index: entries.length - 1 };
+    });
+  }, []);
 
   const goBack = useCallback(() => {
-    setHistoryIdx((i) => Math.max(0, i - 1));
+    setNav((prev) => ({ ...prev, index: Math.max(0, prev.index - 1) }));
   }, []);
 
   const goForward = useCallback(() => {
-    setHistoryIdx((i) => Math.min(history.length - 1, i + 1));
-  }, [history.length]);
+    setNav((prev) => ({
+      ...prev,
+      index: Math.min(prev.entries.length - 1, prev.index + 1),
+    }));
+  }, []);
 
   useEffect(() => {
     const onMouseUp = (e: MouseEvent) => {
@@ -111,8 +112,8 @@ export function App() {
 
       <div className="app-right">
         <TitleBar
-          canGoBack={historyIdx > 0}
-          canGoForward={historyIdx < history.length - 1}
+          canGoBack={nav.index > 0}
+          canGoForward={nav.index < nav.entries.length - 1}
           onBack={goBack}
           onForward={goForward}
         />
