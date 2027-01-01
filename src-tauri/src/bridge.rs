@@ -931,6 +931,7 @@ mod tests {
             bridge: BridgeServer::new(),
             connected_extensions: Arc::new(DashMap::new()),
             filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            settings_write: Default::default(),
             log_bus,
             stats_db,
         };

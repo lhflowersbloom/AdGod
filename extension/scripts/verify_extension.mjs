@@ -241,8 +241,11 @@ function verifyTarget(browser) {
       `import zipfile, json, sys, pathlib
 root = pathlib.Path(sys.argv[2])
 with zipfile.ZipFile(sys.argv[1]) as z:
-    for name in ('manifest.json', 'background/service-worker.js'):
-        if z.read(name).decode('utf-8').replace('\\r\\n', '\\n') != (root / name).read_text(encoding='utf-8'):
+    files = {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and p.name not in {'CHROMEWEBSTORE.md', 'AMO_LISTING.md', 'README.md', '.DS_Store'}}
+    if set(z.namelist()) != files or len(z.namelist()) != len(files):
+        sys.exit('Firefox XPI file list differs from the build')
+    for name in files:
+        if z.read(name) != (root / name).read_bytes():
             sys.exit('Stale Firefox XPI: ' + name)
     print(json.dumps(z.namelist()))`,
       xpiPath,

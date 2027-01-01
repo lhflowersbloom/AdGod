@@ -9,7 +9,14 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const IS_RELEASE = process.argv.includes('--release');
+const live = process.argv.includes('--live');
+const direct = process.argv.includes('--direct');
+if (direct && !live) throw new Error('--direct requires --live');
 const PROFILE = IS_RELEASE ? 'release' : 'debug';
+const browserArg = process.argv.find(a => a.startsWith('--browser='))?.slice(10);
+if (browserArg !== undefined && !['chrome', 'edge'].includes(browserArg)) {
+  throw new Error('Expected --browser=chrome or --browser=edge');
+}
 
 const SITES = [
   {
@@ -70,6 +77,7 @@ function findBrowser() {
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
   ].filter(Boolean);
   for (const exe of candidates) {
+    if (browserArg && path.basename(exe).toLowerCase() !== (browserArg === 'chrome' ? 'chrome.exe' : 'msedge.exe')) continue;
     if (fs.existsSync(exe)) return exe;
   }
   throw new Error('No Chrome or Edge executable found.');
@@ -218,7 +226,7 @@ async function buildLabExample() {
 }
 
 async function startLab(exe) {
-  const proc = spawn(exe, [], { cwd: ROOT, stdio: ['pipe', 'pipe', 'inherit'] });
+  const proc = spawn(exe, live ? ['--live'] : [], { cwd: ROOT, stdio: ['pipe', 'pipe', 'inherit'] });
   const ready = await new Promise((resolve, reject) => {
     const rl = readline.createInterface({ input: proc.stdout });
     const timer = setTimeout(() => reject(new Error('Timed out waiting for mitm_browser_lab READY')), 20000);
@@ -354,22 +362,22 @@ async function verifySite(cdp, site) {
 
 async function main() {
   const browserPath = findBrowser();
-  const labExe = await buildLabExample();
-  const { proc: labProc, ready } = await startLab(labExe);
+  const { proc: labProc, ready } = direct ? {} : await startLab(await buildLabExample());
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adgod-dom-browser-'));
   let browserProc = null;
   let browserCdp = null;
   let cdp = null;
 
   try {
-    const spki = spkiSha256Base64(ready.caCertPath);
     const browserArgs = [
       '--headless=new',
       '--remote-debugging-port=0',
       `--user-data-dir=${userDataDir}`,
-      `--proxy-server=http://127.0.0.1:${ready.proxyPort}`,
-      '--proxy-bypass-list=<-loopback>',
-      `--ignore-certificate-errors-spki-list=${spki}`,
+      ...(direct ? ['--no-proxy-server'] : [
+        `--proxy-server=http://127.0.0.1:${ready.proxyPort}`,
+        '--proxy-bypass-list=<-loopback>',
+        `--ignore-certificate-errors-spki-list=${spkiSha256Base64(ready.caCertPath)}`,
+      ]),
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-gpu',
@@ -388,6 +396,58 @@ async function main() {
     await cdp.send('Network.enable');
     await cdp.send('Runtime.enable');
 
+    if (live) {
+      const results = [];
+      const pages = [
+        ['www.baidu.com', '/', '.ec-tuiguang', 'input[name=wd],textarea[name=wd],#kw'],
+        ['www.baidu.com', '/s?wd=Windows+11', '#content_left .ec-tuiguang', '#content_left h3 a'],
+        ['www.bilibili.com', '/', 'body > .adcard:has(.ad-img)', 'a[href*="/video/"]'],
+        ['news.163.com', '/', '.area_column_ad.mod_js_ad,.mod_top_news_ad.mod_js_ad,.mod_ad_toutu:has(.channel_ad_text_2016)', 'a[href*="/article/"]'],
+        ['news.sina.com.cn', '/', '#hot_list_ad', 'a[href*=".shtml"]'],
+        ['github.com', '/rust-lang/rust', '.ad-banner', 'a[href*="/rust-lang/rust/tree/"]'],
+        ['www.wikipedia.org', '/', '.ad-banner', '#searchInput'],
+        ['www.zhihu.com', '/', '.ad-banner', 'main'],
+        ['www.jd.com', '/', '.ad-banner', 'input'],
+        ['www.mozilla.org', '/en-US/', '.ad-banner', 'main'],
+      ];
+      for (const [domain, pathname, ads, content] of pages) {
+        if (process.argv.includes('--controls') && !(domain === 'github.com' || (domain === 'www.baidu.com' && pathname === '/'))) continue;
+        let status = null;
+        const off = cdp.on('Network.responseReceived', ({ type, response }) => {
+          if (type === 'Document' && new URL(response.url).hostname === domain) status = response.status;
+        });
+        try {
+          const nav = await Promise.race([cdp.send('Page.navigate', { url: `https://${domain}${pathname}` }),
+            sleep(15000).then(() => ({ errorText: 'timeout' }))]);
+          await sleep(domain === 'github.com' ? 10000 : 3500);
+          const { result } = await cdp.send('Runtime.evaluate', {
+            expression: `(() => {
+              const visible = n => !!n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden';
+              const targets = [...document.querySelectorAll(${JSON.stringify(ads)})];
+              const controls = [...document.querySelectorAll(${JSON.stringify(content)})];
+              return {host: location.hostname, title: document.title.slice(0, 80), textLength: document.body?.innerText.length ?? 0, links: document.links.length,
+                targets: targets.length, hidden: targets.filter(n=>!visible(n)).length, visibleContent: controls.filter(visible).length,
+                injected: !!document.getElementById('adgod-cosmetic')};
+            })()`,
+            returnByValue: true,
+          });
+          results.push({ domain, pathname, status, error: nav.errorText ?? null, redirected: result.value.host !== domain, ...result.value });
+        } finally {
+          off();
+          await cdp.send('Page.stopLoading');
+        }
+      }
+      const suffix = `${direct ? '-direct' : ''}${process.argv.includes('--controls') ? '-controls' : ''}`;
+      const reportPath = path.join(ROOT, 'src-tauri', 'target', `live-${path.basename(browserPath)}${suffix}.json`);
+      fs.writeFileSync(reportPath, JSON.stringify(results, null, 2));
+      console.table(results);
+      const incomplete = results.filter(r => r.error || r.redirected || r.status !== 200 || !r.textLength || !r.links || !r.visibleContent);
+      if (incomplete.length) {
+        console.warn('Review required: redirect, load error or missing content marker:', incomplete.map(r => r.domain + r.pathname));
+        process.exitCode = 1;
+      }
+      return;
+    }
     const siteResults = [];
     for (const site of SITES) {
       siteResults.push(await verifySite(cdp, site));
@@ -450,7 +510,7 @@ async function main() {
       sites: siteResults,
     };
 
-    const reportPath = path.join(ROOT, 'src-tauri', 'target', 'mitm-dom-report.json');
+    const reportPath = path.join(ROOT, 'src-tauri', 'target', browserArg ? `mitm-dom-${browserArg}.json` : 'mitm-dom-report.json');
     fs.mkdirSync(path.dirname(reportPath), { recursive: true });
     fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
 

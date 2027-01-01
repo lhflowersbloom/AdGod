@@ -1454,10 +1454,9 @@ mod tests {
                     .await
                     .unwrap()
                     .error_for_status()
-                    .unwrap()
-                    .text()
-                    .await
                     .unwrap();
+                assert_eq!(body.version(), reqwest::Version::HTTP_2, "MITM ALPN");
+                let body = body.text().await.unwrap();
                 assert!(body.contains("id=\"adgod-cosmetic\""));
                 assert!(body.contains("window.__mockExt=true;"));
                 assert!(body.contains(&format!("OK:{path}</body>")));
@@ -1813,7 +1812,7 @@ mod tests {
             use std::time::Instant;
             let rounds = std::env::var("ADGOD_SOAK_ROUNDS")
                 .map(|s| s.parse::<usize>().expect("invalid soak rounds")).unwrap_or(1);
-            assert!((1..=360).contains(&rounds));
+            assert!((1..=5760).contains(&rounds)); // Up to eight hours at five seconds per round.
             let socks = is_mixed.then(|| {
                 reqwest::Client::builder()
                     .proxy(reqwest::Proxy::all(format!("socks5://127.0.0.1:{proxy_port}")).unwrap())

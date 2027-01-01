@@ -32,14 +32,23 @@ pub struct AppState {
     pub bridge: BridgeServer,
     pub connected_extensions: Arc<DashMap<String, ConnectedExtensionInfo>>,
     pub filter_update_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) settings_write: Arc<std::sync::Mutex<()>>,
     pub log_bus: LogBus,
     pub stats_db: StatsDb,
+}
+
+fn startup_settings(data_dir: &std::path::Path) -> AppSettings {
+    if let Err(err) = crate::commands::recover_filter_update(data_dir) {
+        // Preserve the journal for retry, but still reach proxy/DNS recovery.
+        tracing::error!("Filter recovery pending: {err}");
+    }
+    load_settings(data_dir)
 }
 
 impl AppState {
     pub fn init() -> Result<Self, String> {
         let data_dir = resolve_data_dir();
-        let mut settings = load_settings(&data_dir);
+        let mut settings = startup_settings(&data_dir);
 
         // Populate starter rule counts
         let starter_ad_count = AdblockManager::count_rules(STARTER_FILTERS);
@@ -137,6 +146,7 @@ impl AppState {
             bridge,
             connected_extensions,
             filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            settings_write: Default::default(),
             log_bus,
             stats_db,
         })
@@ -266,9 +276,7 @@ impl AppState {
         tauri::async_runtime::spawn(async move {
             let st_work = st.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let cfg = st_work.snapshot_settings();
-                st_work.adblock.reload(&cfg, &st_work.data_dir);
-                st_work.engine_loading.store(false, Ordering::Relaxed);
+                st_work.force_reload_adblock();
             })
             .await;
             if let Some(handle) = app {
@@ -303,6 +311,7 @@ impl AppState {
     }
 
     pub fn force_reload_adblock(&self) {
+        let _write = self.settings_write.lock().unwrap_or_else(|e| e.into_inner());
         self.engine_loading.store(true, Ordering::Relaxed);
         let cfg = self.snapshot_settings();
         self.adblock.reload(&cfg, &self.data_dir);
@@ -311,6 +320,11 @@ impl AppState {
 
     /// Persist settings & update live runtime flags WITHOUT recompiling Adblock or DNS rule lists.
     pub fn save_light(&self, next: AppSettings, rebuild_proxy: bool) -> Result<AppSettings, String> {
+        let _write = self.settings_write.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_light_locked(next, rebuild_proxy)
+    }
+
+    pub(crate) fn save_light_locked(&self, next: AppSettings, rebuild_proxy: bool) -> Result<AppSettings, String> {
         save_settings(&self.data_dir, &next).map_err(|e| format!("保存配置失败: {e}"))?;
         self.settings.store(Arc::new(next.clone()));
         self.dns.update_settings_only(&next);
@@ -321,6 +335,7 @@ impl AppState {
     }
 
     pub fn save_and_sync(&self, next: AppSettings) -> Result<AppSettings, String> {
+        let _write = self.settings_write.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot_settings();
         let adblock_rules_changed = prev.ad_blocker.low_memory_mode != next.ad_blocker.low_memory_mode
             || prev.ad_blocker.subscriptions.iter().map(|s| (
@@ -452,6 +467,33 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn startup_keeps_settings_and_pending_journal_on_recovery_errors() {
+        let root = std::env::temp_dir().join(format!("adgod_startup_{}", Uuid::new_v4()));
+        let cfg = AppSettings { protection_enabled: true, ..Default::default() };
+        save_settings(&root, &cfg).unwrap();
+        let token = Uuid::new_v4().to_string();
+        let dir = root.join(format!(".filter-update-{token}"));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = root.join(".filter-commit.json");
+        let target = root.join("filters/base.txt");
+        std::fs::write(&target, "candidate").unwrap();
+        let key = Uuid::new_v4().to_string();
+        let pending = serde_json::json!([token, [{"id":"base","backup":key}]]).to_string();
+        for journal in ["{truncated", pending.as_str()] {
+            std::fs::write(&marker, journal).unwrap();
+            assert!(startup_settings(&root).protection_enabled);
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), journal);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "candidate");
+            assert!(crate::commands::recover_filter_update(&root).is_err());
+        }
+        std::fs::write(dir.join(format!("{key}.bak")), "original").unwrap();
+        assert!(startup_settings(&root).protection_enabled);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "original");
+        assert!(!marker.exists() && !dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn save_light_persists_protection_flag_without_reloading_engine() {
         let tmp = std::env::temp_dir().join(format!("adgod_state_light_{}", Uuid::new_v4()));
         std::fs::create_dir_all(tmp.join("filters")).unwrap();
@@ -491,6 +533,7 @@ mod tests {
             bridge: BridgeServer::new(),
             connected_extensions: Arc::new(DashMap::new()),
             filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            settings_write: Default::default(),
             log_bus,
             stats_db,
         };

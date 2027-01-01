@@ -836,6 +836,33 @@ mod tests {
     }
 
     #[test]
+    fn external_writer_lock_requeues_then_commits_exactly_once() {
+        let (db, path) = test_db();
+        db.core().conn.lock().unwrap().busy_timeout(Duration::from_millis(25)).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.record(StatKind::AdBlocked, "c", "d", "a", "p", "locked.example", 42);
+        db.flush_pending();
+        assert_eq!(db.metrics()["flushFailures"], 1);
+        assert_eq!(db.metrics()["pendingLen"], 1);
+        assert!(db.core().next_retry_at.lock().unwrap().is_some());
+        other.execute_batch("ROLLBACK").unwrap();
+        db.flush_pending_force();
+        db.flush_pending_force();
+        assert_eq!(db.metrics()["flushCommits"], 1);
+        assert_eq!(db.metrics()["pendingLen"], 0);
+        assert!(db.core().next_retry_at.lock().unwrap().is_none());
+        drop(other);
+        drop(db);
+        let reopened = StatsDb::open(&path).unwrap();
+        let bundle = reopened.query_bundle("all");
+        assert_eq!(bundle.overview.total_requests, 1);
+        assert_eq!(bundle.apps[0].bytes_saved, 42);
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn failed_batch_rolls_back_and_shutdown_retries_during_backoff() {
         let db = StatsDb::open(Path::new(":memory:")).unwrap();
         db.core().conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_domain BEFORE INSERT ON domain_stats BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();

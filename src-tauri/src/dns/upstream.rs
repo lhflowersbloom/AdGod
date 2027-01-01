@@ -600,6 +600,10 @@ mod tests {
                         let _ = tls.write_all(&(wire.len() as u16).to_be_bytes()).await;
                         let _ = tls.write_all(&wire).await;
                         let _ = tls.flush().await;
+                        if req.id() == 0x1002 {
+                            tls.shutdown().await.unwrap();
+                            break;
+                        }
                     }
                 });
             }
@@ -617,12 +621,17 @@ mod tests {
         assert_eq!(Message::from_vec(&r2).unwrap().id(), 0x1002);
         assert_eq!(accepted.load(Ordering::Relaxed), 1);
 
-        reset_dot_pool();
+        // The upstream closed the idle TLS stream after answering q2.
         let r3 = forward_dot_with_connector(&connector, addr, "dot.local", &q1)
             .await
             .unwrap();
         assert_eq!(Message::from_vec(&r3).unwrap().id(), 0x1001);
         assert_eq!(accepted.load(Ordering::Relaxed), 2);
+
+        reset_dot_pool();
+        let r4 = forward_dot_with_connector(&connector, addr, "dot.local", &q1).await.unwrap();
+        assert_eq!(Message::from_vec(&r4).unwrap().id(), 0x1001);
+        assert_eq!(accepted.load(Ordering::Relaxed), 3);
 
         server.abort();
         let _ = server.await;

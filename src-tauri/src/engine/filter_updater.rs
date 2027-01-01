@@ -45,7 +45,7 @@ fn is_private_or_local(ip: IpAddr) -> bool {
     }
 }
 
-fn replace_subscription_file(temp: &Path, target: &Path) -> Result<(), String> {
+pub(crate) fn replace_subscription_file(temp: &Path, target: &Path) -> Result<(), String> {
     #[cfg(windows)]
     if target.exists() {
         use std::os::windows::ffi::OsStrExt;
@@ -110,7 +110,10 @@ pub fn write_file_atomically(target: &Path, content: &str) -> Result<(), String>
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let temp_path = target.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&temp_path, content).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::write(&temp_path, content) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err.to_string());
+    }
     if let Err(e) = replace_subscription_file(&temp_path, target) {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
@@ -119,6 +122,9 @@ pub fn write_file_atomically(target: &Path, content: &str) -> Result<(), String>
 }
 
 async fn read_bounded_utf8(mut resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err("远程服务器仅返回部分内容，已取消更新".into());
+    }
     if resp
         .content_length()
         .is_some_and(|n| n > max_bytes as u64)
@@ -226,12 +232,29 @@ pub async fn download_subscription(
         .inspect_err(|msg| {
             sub.last_error = Some(msg.clone());
         })?;
-    let count = AdblockManager::count_rules(&body);
-    let path = data_dir.join("filters").join(format!("{}.txt", sub.id));
-    if let Err(e) = write_file_atomically(&path, &body) {
-        sub.last_error = Some(e.clone());
-        return Err(e);
+    install_subscription(sub, data_dir, &body).inspect_err(|msg| {
+        sub.last_error = Some(msg.clone());
+    })
+}
+
+fn install_subscription(
+    sub: &mut FilterSubscription,
+    data_dir: &Path,
+    body: &str,
+) -> Result<usize, String> {
+    let body = body.trim_start_matches('\u{feff}').trim_start();
+    let count = AdblockManager::count_rules(body);
+    if count == 0 || body.starts_with(['<', '{']) || body.contains('\0')
+        || !body.lines().any(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with(['!', '['])
+                && adblock::lists::parse_filter(line, false, Default::default()).is_ok()
+        })
+    {
+        return Err("订阅内容无效，未替换原有规则".into());
     }
+    let path = data_dir.join("filters").join(format!("{}.txt", sub.id));
+    write_file_atomically(&path, body)?;
 
     sub.rule_count = count;
     sub.last_updated = Some(Utc::now().to_rfc3339());
@@ -270,6 +293,25 @@ pub async fn download_text_direct(url: &str, proxy_url: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_subscription_keeps_last_good_rules_and_recovers() {
+        let dir = std::env::temp_dir().join(format!("adgod_sub_{}", uuid::Uuid::new_v4()));
+        let mut sub = AppSettings::default().ad_blocker.subscriptions.into_iter()
+            .find(|s| !s.builtin).unwrap();
+        let path = dir.join("filters").join(format!("{}.txt", sub.id));
+        install_subscription(&mut sub, &dir, "||old.example^").unwrap();
+        let stamp = sub.last_updated.clone();
+        for bad in ["", "[Adblock Plus 2.0]\n! empty", "\u{feff} <html>error</html>", "{\"error\":1}", "||broken.example^\0"] {
+            assert!(install_subscription(&mut sub, &dir, bad).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "||old.example^");
+            assert_eq!(sub.rule_count, 1);
+            assert_eq!(sub.last_updated, stamp);
+        }
+        install_subscription(&mut sub, &dir, "! list\nexample.org##.ad").unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "! list\nexample.org##.ad");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn subscription_file_replacement_uses_complete_new_contents() {
@@ -378,12 +420,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut req_buf = [0u8; 1024];
                 let n = sock.read(&mut req_buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&req_buf[..n]);
-                if req.contains("GET /big-cl ") {
+                if req.contains("GET /partial ") {
+                    sock.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").await.unwrap();
+                } else if req.contains("GET /big-cl ") {
                     let _ = sock
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nConnection: close\r\n\r\nabc")
                         .await;
@@ -425,6 +469,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_bounded_utf8(r3, 64).await.unwrap(), "||ok.example^");
+
+        let partial = client.get(format!("http://{addr}/partial")).send().await.unwrap();
+        assert!(read_bounded_utf8(partial, 64).await.is_err());
 
         server.await.unwrap();
     }

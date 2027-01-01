@@ -41,7 +41,7 @@ struct SnapshotMeta {
     domain_cosmetics: Vec<(Vec<String>, String, bool)>,
 }
 
-const SNAPSHOT_VERSION: &str = "v1";
+const SNAPSHOT_VERSION: &str = "v2";
 const SNAPSHOT_FILE_NAME: &str = ".engine_snapshot.bin";
 
 fn fnv1a_update(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
@@ -57,7 +57,14 @@ fn fnv1a_update(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
     *h2 = h2.wrapping_mul(0x100000001b3);
 }
 
-fn compute_snapshot_fingerprint(settings: &AppSettings, data_dir: &Path) -> String {
+// Only retain one subscription at a time. On a cache miss, fingerprint the
+// actual compile inputs again in case an update replaced a file during lookup.
+fn visit_snapshot_inputs(
+    settings: &AppSettings,
+    data_dir: &Path,
+    include_external: bool,
+    mut visit: impl FnMut(&crate::config::models::FilterSubscription, String),
+) -> String {
     let mut h1: u64 = 0xcbf29ce484222325;
     let mut h2: u64 = 0x84222325cbf29ce4;
     fnv1a_update(&mut h1, &mut h2, SNAPSHOT_VERSION.as_bytes());
@@ -80,17 +87,13 @@ fn compute_snapshot_fingerprint(settings: &AppSettings, data_dir: &Path) -> Stri
         if sub.builtin || sub.url.starts_with("builtin://") {
             fnv1a_update(&mut h1, &mut h2, b"builtin");
             fnv1a_update(&mut h1, &mut h2, STARTER_FILTERS.as_bytes());
-        } else {
+            visit(sub, STARTER_FILTERS.to_owned());
+        } else if include_external {
             let file_path = data_dir.join("filters").join(format!("{}.txt", sub.id));
-            if let Ok(meta) = fs::metadata(&file_path) {
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let stamp = format!("{}:{}", meta.len(), mtime);
-                fnv1a_update(&mut h1, &mut h2, stamp.as_bytes());
+            if let Ok(text) = fs::read_to_string(&file_path) {
+                fnv1a_update(&mut h1, &mut h2, b"external");
+                fnv1a_update(&mut h1, &mut h2, text.as_bytes());
+                visit(sub, text);
             } else {
                 fnv1a_update(&mut h1, &mut h2, b"missing");
             }
@@ -108,6 +111,10 @@ fn compute_snapshot_fingerprint(settings: &AppSettings, data_dir: &Path) -> Stri
         fnv1a_update(&mut h1, &mut h2, trimmed.as_bytes());
     }
     format!("{h1:016x}{h2:016x}")
+}
+
+fn snapshot_fingerprint(settings: &AppSettings, data_dir: &Path) -> String {
+    visit_snapshot_inputs(settings, data_dir, true, |_, _| {})
 }
 
 fn try_load_snapshot(data_dir: &Path, fingerprint: &str) -> Option<CompiledAdblock> {
@@ -269,6 +276,11 @@ impl AdblockManager {
         self.inner.load().rule_count
     }
 
+    pub(crate) fn publish_prepared(&self, prepared: Self) {
+        self.inner.store(prepared.inner.load_full());
+        self.allowlist.store(prepared.allowlist.load_full());
+    }
+
     pub fn count_rules(text: &str) -> usize {
         text.lines()
             .map(str::trim)
@@ -277,16 +289,13 @@ impl AdblockManager {
     }
 
     fn compile(settings: &AppSettings, data_dir: &Path, include_external: bool) -> CompiledAdblock {
-        let snapshot_fingerprint = if include_external {
-            let fp = compute_snapshot_fingerprint(settings, data_dir);
+        if include_external && data_dir.join("filters").join(SNAPSHOT_FILE_NAME).is_file() {
+            let fp = snapshot_fingerprint(settings, data_dir);
             if let Some(cached) = try_load_snapshot(data_dir, &fp) {
                 tracing::info!("Loaded adblock engine from snapshot ({} rules)", cached.rule_count);
                 return cached;
             }
-            Some(fp)
-        } else {
-            None
-        };
+        }
 
         let mut filter_set = FilterSet::new(!settings.ad_blocker.low_memory_mode);
         let mut source_meta: HashMap<usize, (String, bool)> = HashMap::new();
@@ -294,21 +303,7 @@ impl AdblockManager {
         let mut total_rules = 0usize;
         let opts = ParseOptions::default();
 
-        for sub in &settings.ad_blocker.subscriptions {
-            if !sub.enabled {
-                continue;
-            }
-            let content = if sub.builtin || sub.url.starts_with("builtin://") {
-                Some(STARTER_FILTERS.to_string())
-            } else if include_external {
-                let file_path = data_dir.join("filters").join(format!("{}.txt", sub.id));
-                fs::read_to_string(file_path).ok()
-            } else {
-                None
-            };
-            let Some(text) = content else {
-                continue;
-            };
+        let fp = visit_snapshot_inputs(settings, data_dir, include_external, |sub, text| {
             if sub.builtin || sub.url.starts_with("builtin://") {
                 collect_domain_cosmetics(&text, &mut domain_cosmetics);
             }
@@ -316,7 +311,7 @@ impl AdblockManager {
             let is_privacy = sub.category == FilterCategory::Privacy;
             let rec = filter_set.add_filter_list(text, opts);
             source_meta.insert(rec.source_index, (sub.name.clone(), is_privacy));
-        }
+        });
 
         // User rules take highest priority semantics via Adblock Engine exception handling
         let user_text = settings
@@ -343,10 +338,8 @@ impl AdblockManager {
             source_meta,
             domain_cosmetics,
         };
-        if let Some(fp) = snapshot_fingerprint {
-            if Self::has_downloaded_external_filters(settings, data_dir) || total_rules >= 500 {
-                save_snapshot(data_dir, &fp, &compiled);
-            }
+        if include_external && (Self::has_downloaded_external_filters(settings, data_dir) || total_rules >= 500) {
+            save_snapshot(data_dir, &fp, &compiled);
         }
         compiled
     }
@@ -713,6 +706,7 @@ mod tests {
         assert!(!AdblockManager::host_matches_allowlist("notexample.com", &entries));
     }
 
+
     #[test]
     fn site_ad_containers_are_scoped_to_the_expected_host() {
         let manager = AdblockManager::new_fast(&AppSettings::default());
@@ -1014,7 +1008,7 @@ mod tests {
         );
 
         // Second load hits the snapshot cache and preserves scriptlets & domain cosmetics.
-        let fp = compute_snapshot_fingerprint(&settings, &tmp);
+        let fp = snapshot_fingerprint(&settings, &tmp);
         let loaded = try_load_snapshot(&tmp, &fp).expect("snapshot should load");
         assert_eq!(loaded.rule_count, m1.total_rules());
 
@@ -1033,13 +1027,23 @@ mod tests {
         let cos = m2.get_page_cosmetics("https://ext.snap/", "ext.snap", "<html></html>");
         assert!(cos.dom_shield_selectors.iter().any(|s| s == ".snap-ad"));
 
+        // Same size and timestamp, different contents.
+        let modified = fs::metadata(&sub_path).unwrap().modified().unwrap();
+        fs::write(&sub_path, "||snap-other.example^\next.snap##.snap-ad\n").unwrap();
+        fs::File::options().write(true).open(&sub_path).unwrap().set_modified(modified).unwrap();
+        assert_ne!(fp, snapshot_fingerprint(&settings, &tmp));
+        fs::write(&snap_file, [0xff; 4]).unwrap();
+        assert!(try_load_snapshot(&tmp, &fp).is_none());
+        let _rebuilt = AdblockManager::new(&settings, &tmp);
+        assert!(try_load_snapshot(&tmp, &snapshot_fingerprint(&settings, &tmp)).is_some());
+
         // Modifying the filter file invalidates the snapshot fingerprint.
         fs::write(
             &sub_path,
             "||snap-second.example^\n||extra-longer-rule.example^\n",
         )
         .unwrap();
-        assert!(try_load_snapshot(&tmp, &compute_snapshot_fingerprint(&settings, &tmp)).is_none());
+        assert!(try_load_snapshot(&tmp, &snapshot_fingerprint(&settings, &tmp)).is_none());
         let m3 = AdblockManager::new(&settings, &tmp);
         assert!(
             m3.check_request(
@@ -1055,7 +1059,7 @@ mod tests {
 
         // Toggling low_memory_mode also invalidates the snapshot.
         settings.ad_blocker.low_memory_mode = true;
-        assert!(try_load_snapshot(&tmp, &compute_snapshot_fingerprint(&settings, &tmp)).is_none());
+        assert!(try_load_snapshot(&tmp, &snapshot_fingerprint(&settings, &tmp)).is_none());
         let _ = fs::remove_dir_all(&tmp);
     }
 

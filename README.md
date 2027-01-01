@@ -6,6 +6,8 @@ Windows 广告过滤与隐私防护工具。桌面端通过本地代理和 DNS �
 
 ## 下载与升级
 
+当前源码为 **v1.2.3 候选版**。下表仍指向已发布的 v1.2.2。测试候选版时，请先核对随包提供的 `SHA256SUMS.txt`，恢复系统 DNS、关闭代理接管并从托盘退出，使用同类型安装包升级。
+
 适用于 Windows 10 / 11 x64，需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。两个安装包都包含 Chrome、Edge 和 Firefox 扩展资源，选择一个即可。
 
 | v1.2.2 下载 | 适用场景 |

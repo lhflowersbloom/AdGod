@@ -371,6 +371,7 @@ export async function createBackgroundTestHarness(options = {}) {
   };
 
   const declarativeNetRequest = {
+    async getEnabledRulesets() { return [...state.enabledRulesets]; },
     async updateEnabledRulesets({ enableRulesetIds = [], disableRulesetIds = [] }) {
       for (const id of disableRulesetIds) state.enabledRulesets.delete(id);
       for (const id of enableRulesetIds) state.enabledRulesets.add(id);
@@ -497,6 +498,7 @@ export async function createBackgroundTestHarness(options = {}) {
     sendMessage,
     triggerAlarm,
     triggerStartup,
+    triggerInstall: () => Promise.all(listeners.onInstalled.map(fn => fn({ reason: 'install' }))),
     triggerContextMenu,
   };
 }
@@ -507,6 +509,30 @@ const tests = [];
 function test(name, fn) {
   tests.push({ name, fn });
 }
+
+test('Fresh install enables missing static rules before probing the desktop and skips redundant updates', async () => {
+  const h = await createBackgroundTestHarness({bridge: new MockDesktopBridge({online:false})});
+  const dnr = h.chrome.declarativeNetRequest;
+  const update = dnr.updateEnabledRulesets;
+  const send = h.chrome.runtime.sendNativeMessage;
+  const events = [];
+  h.state.enabledRulesets.clear();
+  h.state.enabledRulesets.add('ruleset_ads');
+  dnr.updateEnabledRulesets = async delta => {
+    events.push('rules');
+    assert.equal(delta.enableRulesetIds.length, 4);
+    assert.ok(!delta.enableRulesetIds.includes('ruleset_ads'));
+    return update(delta);
+  };
+  h.chrome.runtime.sendNativeMessage = (...args) => {
+    events.push('probe');
+    return send(...args);
+  };
+  await h.triggerInstall();
+  assert.deepEqual(events.slice(0,2), ['rules','probe']);
+  assert.equal(events.filter(e => e === 'rules').length, 1);
+  assert.equal(h.state.enabledRulesets.size, 5);
+});
 
 test("1. desktopBridge timeout aborts hung native host & classifies reachable vs unreachable", async () => {
   const bridge = new MockDesktopBridge({ online: true });
@@ -714,6 +740,20 @@ test("4. Silent desktop crash during TOGGLE_SITE / ADD_QUICK_RULE / ADD_COSMETIC
         (r) => r.condition?.urlFilter === "||cdn.ads.example/banner.png"
       )
     );
+  }
+
+  {
+    const bridge = new MockDesktopBridge({ online: true, protectionEnabled: true });
+    const h = await createBackgroundTestHarness({ bridge });
+    await h.sendMessage({ type: "GET_STATE" });
+    assert.equal(h.state.enabledRulesets.size, 0);
+    bridge.online = false;
+    await h.triggerContextMenu({ menuItemId: "rg-toggle-site" }, { id: 1, url: "https://site.example/home" });
+    assert.equal(h.sessionData.rg_desktop_state.connected, false);
+    assert.equal(h.localData.rg_pending_desktop_sync, true);
+    assert.equal(h.state.enabledRulesets.size, 5);
+    assert.ok([...h.state.dynamicRules.values()].some(r => r.condition?.requestDomains?.includes("site.example")));
+    assert.deepEqual((await h.sendMessage({ type: "GET_STATE" })).settings.allowlist, ["site.example"]);
   }
 
   // 4e: SYNC_WITH_DESKTOP offline fallback when previously connected

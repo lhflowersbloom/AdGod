@@ -10,7 +10,7 @@ pub enum ThemeMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct GeneralSettings {
     pub theme: ThemeMode,
     pub language: String,
@@ -550,6 +550,8 @@ impl Default for OutboundProxySettings {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_commit: Option<String>,
     pub protection_enabled: bool,
     pub general: GeneralSettings,
     pub ad_blocker: AdBlockerSettings,

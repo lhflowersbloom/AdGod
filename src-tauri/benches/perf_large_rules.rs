@@ -308,6 +308,8 @@ fn run_real_benchmark(files: &[PathBuf], requests: usize) {
     );
     assert_eq!(engine.total_rules(), dataset.expected_rules);
 
+    let snapshot = dataset.tmp_dir.join("filters/.engine_snapshot.bin");
+    assert!(snapshot.is_file(), "cold compile did not persist a snapshot");
     let queries = build_real_queries(&dataset.blocked_sample_domains, requests);
     let check = |host: &str, url: &str, rtype: &str| {
         engine.check_request(
@@ -348,6 +350,13 @@ fn run_real_benchmark(files: &[PathBuf], requests: usize) {
     let reload_after = sample_memory();
     assert_eq!(reloaded_rules, dataset.expected_rules);
     assert_eq!(engine.total_rules(), dataset.expected_rules);
+    let cached_blocked = queries.iter().filter(|(host, url, ty)| check(host, url, ty).blocked).count();
+    assert_eq!(cached_blocked, blocked_count, "cached engine changed decisions count");
+    fs::remove_file(snapshot).expect("remove benchmark-only snapshot");
+    let forced = Instant::now();
+    let rebuilt = engine.reload(&dataset.settings, &dataset.tmp_dir);
+    let forced_reload_ms = forced.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(rebuilt, dataset.expected_rules);
 
     let mut out = serde_json::json!({
         "mode": "real_subscriptions",
@@ -370,6 +379,7 @@ fn run_real_benchmark(files: &[PathBuf], requests: usize) {
         "private_delta_bytes": mem_after.private_bytes as i64 - mem_before.private_bytes as i64,
         "peak_ws_bytes": mem_after.peak_working_set,
         "reload_ms": reload_ms,
+        "forced_reload_ms": forced_reload_ms,
         "reload_before_ws_bytes": reload_before.working_set,
         "reload_after_ws_bytes": reload_after.working_set,
         "reload_after_private_bytes": reload_after.private_bytes,
@@ -382,10 +392,14 @@ fn run_real_benchmark(files: &[PathBuf], requests: usize) {
     {
         let mut filter_set = FilterSet::new(true);
         let opts = ParseOptions::default();
+        let parse_start = Instant::now();
         for text in &dataset.loaded_texts {
             filter_set.add_filter_list(text.clone(), opts);
         }
+        out["raw_list_add_ms"] = serde_json::json!(parse_start.elapsed().as_secs_f64() * 1000.0);
+        let build_start = Instant::now();
         let raw_engine = Engine::new_with_filter_set(filter_set);
+        out["raw_engine_build_ms"] = serde_json::json!(build_start.elapsed().as_secs_f64() * 1000.0);
         let ser_started = Instant::now();
         let snapshot_bytes = raw_engine.serialize();
         let snapshot_serialize_ms = ser_started.elapsed().as_secs_f64() * 1000.0;

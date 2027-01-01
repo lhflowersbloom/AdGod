@@ -102,6 +102,13 @@ for (const browser of targets) {
   fs.copyFileSync(manifestSrc, path.join(distDir, "manifest.json"));
   fs.cpSync(iconsDir, path.join(distDir, "icons"), { recursive: true });
   fs.cpSync(rulesDir, path.join(distDir, "rules"), { recursive: true });
+  if (browser === 'firefox') {
+    // Reduce startup I/O without changing rule IDs, categories or permissions.
+    for (const resource of JSON.parse(fs.readFileSync(manifestSrc, 'utf8')).declarative_net_request.rule_resources) {
+      const file = path.join(distDir, resource.path);
+      fs.writeFileSync(file, JSON.stringify(JSON.parse(fs.readFileSync(file, 'utf8'))));
+    }
+  }
 
   if (browser === "firefox") {
     run(`python "${path.join(__dirname, "pack_xpi.py")}"`);

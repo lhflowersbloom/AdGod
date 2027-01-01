@@ -298,6 +298,7 @@ async fn main() {
     let tmp = std::env::temp_dir().join(format!("adgod_dom_lab_{}", Uuid::new_v4()));
     fs::create_dir_all(tmp.join("filters")).unwrap();
 
+    let live = std::env::args().any(|arg| arg == "--live");
     let (origin_port, origin_ca_pem, origin_handle) = start_mock_https_origin().await;
 
     let mut settings = AppSettings {
@@ -313,7 +314,7 @@ async fn main() {
         "news.sina.com.cn##.ext-sub-spa-ad\nwww.baidu.com##+js(set-constant, __adgodScriptletFlag, true)\n",
     )
     .unwrap();
-    settings.ad_blocker.subscriptions.push(FilterSubscription {
+    if !live { settings.ad_blocker.subscriptions.push(FilterSubscription {
         id: "lab-ext-dom".into(),
         name: "Lab External DOM & Scriptlet".into(),
         description: String::new(),
@@ -324,7 +325,7 @@ async fn main() {
         rule_count: 2,
         last_updated: None,
         last_error: None,
-    });
+    }); }
     load_optional_external_filters(&mut settings, &tmp);
 
     let adblock = AdblockManager::new(&settings, &tmp);
@@ -341,13 +342,15 @@ async fn main() {
         .no_gzip()
         .no_brotli()
         .no_deflate()
-        .add_root_certificate(reqwest::Certificate::from_pem(origin_ca_pem.as_bytes()).unwrap())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .danger_accept_invalid_certs(false);
-    for domain in PAGE_DOMAINS.iter().chain(AD_DOMAINS.iter()) {
-        builder = builder.resolve(domain, SocketAddr::from(([127, 0, 0, 1], origin_port)));
+    if !live {
+        builder = builder.add_root_certificate(reqwest::Certificate::from_pem(origin_ca_pem.as_bytes()).unwrap());
+        for domain in PAGE_DOMAINS.iter().chain(AD_DOMAINS.iter()) {
+            builder = builder.resolve(domain, SocketAddr::from(([127, 0, 0, 1], origin_port)));
+        }
     }
     let upstream_direct = builder.build().unwrap();
 

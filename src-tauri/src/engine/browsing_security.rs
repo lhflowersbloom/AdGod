@@ -38,18 +38,18 @@ impl BrowsingSecurityEngine {
 
     fn parse_threat_text(text: &str, set: &mut HashSet<String>) {
         for line in text.lines() {
-            let trimmed = line.trim();
+            let trimmed = line.split('#').next().unwrap_or_default().trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
                 continue;
             }
             // Handle hosts format "127.0.0.1 domain.com" or plain domain
-            let candidate = if let Some(rest) = trimmed.strip_prefix("127.0.0.1 ") {
-                rest.trim()
-            } else if let Some(rest) = trimmed.strip_prefix("0.0.0.0 ") {
-                rest.trim()
-            } else {
-                trimmed
+            let mut words = trimmed.split_whitespace();
+            let candidate = match words.next() {
+                Some("127.0.0.1" | "0.0.0.0" | "::1" | "::") => words.next().unwrap_or_default(),
+                Some(host) => host,
+                None => continue,
             };
+            if words.next().is_some() { continue; }
             let host_only = candidate
                 .split('/')
                 .next()
@@ -57,11 +57,31 @@ impl BrowsingSecurityEngine {
                 .trim()
                 .trim_start_matches("||")
                 .trim_end_matches('^')
+                .trim_end_matches('.')
                 .to_ascii_lowercase();
-            if host_only.contains('.') && host_only != "localhost" {
+            if host_only.contains('.') && host_only.len() <= 253
+                && host_only.split('.').all(|label| !label.is_empty() && label.len() <= 63
+                    && !label.starts_with('-') && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
                 set.insert(host_only);
             }
         }
+    }
+
+    pub(crate) fn prepare_feed(text: &str) -> Result<HashSet<String>, String> {
+        let text = text.trim_start_matches('\u{feff}').trim_start();
+        if text.starts_with(['<', '{', '[']) || text.contains('\0') {
+            return Err("威胁库响应格式无效，保留原有规则".into());
+        }
+        let mut set = HashSet::new();
+        Self::parse_threat_text(text, &mut set);
+        if set.is_empty() { return Err("威胁库没有可用域名，保留原有规则".into()); }
+        Self::parse_threat_text(STARTER_THREATS, &mut set);
+        Ok(set)
+    }
+
+    pub(crate) fn publish_feed(&self, set: HashSet<String>) {
+        self.threats.store(Arc::new(set));
     }
 
     fn load_domains(data_dir: &Path) -> HashSet<String> {
@@ -69,7 +89,7 @@ impl BrowsingSecurityEngine {
         Self::parse_threat_text(STARTER_THREATS, &mut set);
         let custom_file = data_dir.join("filters").join("threats.txt");
         if let Ok(content) = fs::read_to_string(custom_file) {
-            Self::parse_threat_text(&content, &mut set);
+            Self::parse_threat_text(content.trim_start_matches('\u{feff}'), &mut set);
         }
         set
     }
@@ -254,6 +274,15 @@ fn html_escape(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_empty_and_error_feeds_before_adding_builtins() {
+        for invalid in ["", "# header\n! comment", "<html>\nerror.example\n</html>", "{\"a\":1.0}", "not a domain.example", "a..com", "bad.example\0"] {
+            assert!(BrowsingSecurityEngine::prepare_feed(invalid).is_err());
+        }
+        let set = BrowsingSecurityEngine::prepare_feed("\u{feff}0.0.0.0\tBad.Example # info\n||other.test^").unwrap();
+        assert!(set.contains("bad.example") && set.contains("other.test") && set.contains("test-malware.adgod.local"));
+    }
 
     #[test]
     fn detects_threat_and_honors_bypass_token() {

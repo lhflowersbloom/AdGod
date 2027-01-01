@@ -819,11 +819,15 @@ async function fullSync(
 }
 
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
-  const current = await getSettings();
-  if (reason === chrome.runtime.OnInstalledReason.INSTALL) {
-    await saveSettings(defaultSettings());
+  const fresh = reason === chrome.runtime.OnInstalledReason.INSTALL;
+  const settings = fresh ? defaultSettings() : await getSettings();
+  if (fresh) {
+    // Initialize the manifest defaults before menu creation and bridge I/O.
+    const initialRules = syncRulesets(settings).catch(error => {
+      console.warn('Initial static rules unavailable; retrying during full sync', error);
+    });
+    await Promise.all([saveSettings(settings), initialRules]);
   }
-  const settings = reason === chrome.runtime.OnInstalledReason.INSTALL ? defaultSettings() : current;
   await createContextMenus();
   await refreshDesktopAndReconcile(settings, { force: true, forceFullSync: true });
   const latestSettings = await getSettings();

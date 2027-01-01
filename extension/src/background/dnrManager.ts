@@ -40,11 +40,14 @@ export async function syncRulesets(
         ruleset_security: false,
       };
 
+  const active = new Set(await chrome.declarativeNetRequest.getEnabledRulesets());
   for (const id of STATIC_RULESET_IDS) {
+    if (active.has(id) === desired[id]) continue;
     if (desired[id]) enableIds.push(id);
     else disableIds.push(id);
   }
 
+  if (!enableIds.length && !disableIds.length) return;
   await chrome.declarativeNetRequest.updateEnabledRulesets({
     enableRulesetIds: enableIds,
     disableRulesetIds: disableIds,

@@ -33,6 +33,7 @@ export function PopupApp() {
   const [hasHostPerm, setHasHostPerm] = useState(true);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useExtTheme(settings?.general.theme ?? "system");
 
@@ -46,6 +47,8 @@ export function PopupApp() {
       } catch {
         setHasHostPerm(true);
       }
+      // Firefox may report the add-on installed before its DNR store is ready.
+      await chrome.declarativeNetRequest.getEnabledRulesets();
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       const tid = tab?.id;
       setActiveTabId(tid);
@@ -67,15 +70,18 @@ export function PopupApp() {
         setStats(res.stats);
         setDesktopState(res.desktopState ?? null);
         setTabStat(res.tabStat ?? { blocked: 0, bytesSaved: 0 });
-      }
+      } else setLoadFailed(true);
     };
-    void load();
+    void load().catch(() => setLoadFailed(true));
   }, []);
 
   if (!settings || !stats) {
+    if (loadFailed) return <div className="popup-root" role="alert">
+      {navigator.language.startsWith('zh') ? '初始化失败，请重新打开扩展。' : 'Initialization failed. Reopen the extension.'}
+    </div>;
     return (
       <div className="popup-root" style={{ display: "grid", placeItems: "center" }}>
-        <span style={{ color: "var(--text-muted)" }}>Loading...</span>
+        <span style={{ color: "var(--text-muted)" }}>{navigator.language.startsWith('zh') ? '正在初始化过滤规则…' : 'Initializing filter rules…'}</span>
       </div>
     );
   }

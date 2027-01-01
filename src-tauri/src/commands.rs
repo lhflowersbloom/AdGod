@@ -8,7 +8,7 @@ use crate::dns::upstream::measure_server_latency;
 use crate::engine::browsing_security::TempBypassEntry;
 use crate::engine::filter_updater::{
     download_subscription, download_subscriptions_concurrent, download_text_direct,
-    is_timestamp_due, write_file_atomically,
+    is_timestamp_due, replace_subscription_file, write_file_atomically,
 };
 use crate::engine::userscripts::parse_userscript;
 use crate::proxy::ca::CertStatus;
@@ -292,13 +292,11 @@ pub async fn add_subscription(
     };
     let cur_cfg = state.snapshot_settings();
     let proxy_url = active_internal_proxy_url(&cur_cfg);
-    let _ = download_subscription(&mut sub, &state.data_dir, proxy_url.as_deref()).await;
-    let mut cfg = state.snapshot_settings();
-    cfg.ad_blocker.subscriptions.push(sub);
+    let stage = FilterStage::new(&state);
+    let _ = download_subscription(&mut sub, &stage.dir, proxy_url.as_deref()).await;
     let st = state.inner().clone();
     run_blocking(move || {
-        let _ = st.save_light(cfg, false);
-        st.force_reload_adblock();
+        merge_filter_updates_and_reload(&st, vec![sub], stage, None, true)?;
         Ok(build_dashboard_snapshot(&st))
     })
     .await
@@ -315,8 +313,8 @@ pub async fn remove_subscription(
         cfg.ad_blocker
             .subscriptions
             .retain(|s| s.id != id || s.builtin);
-        let _ = fs::remove_file(st.data_dir.join("filters").join(format!("{id}.txt")));
         st.save_and_sync(cfg)?;
+        let _ = fs::remove_file(st.data_dir.join("filters").join(format!("{id}.txt")));
         Ok(build_dashboard_snapshot(&st))
     })
     .await
@@ -329,32 +327,173 @@ pub struct FilterUpdateSummary {
     pub threat_updated: bool,
 }
 
+// Downloads stay isolated until the blocking commit. Drop also runs on cancellation
+// and unwinding. Keep a backup on disk if the OS refuses a rollback.
+#[derive(Serialize, Deserialize)]
+struct FilterUndo {
+    id: String,
+    backup: Option<String>,
+}
+
+fn valid_filter_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_- .".contains(&b))
+}
+
+fn filter_commit_lock(root: &std::path::Path) -> Result<fs::File, String> {
+    let file = fs::File::options().create(true).truncate(false).write(true)
+        .open(root.join(".filter-commit.lock")).map_err(|e| e.to_string())?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+pub(crate) fn recover_filter_update(root: &std::path::Path) -> Result<(), String> {
+    let _lock = filter_commit_lock(root)?;
+    recover_locked(root).map_err(|e| format!("恢复订阅更新失败: {e}"))
+}
+
+fn recover_locked(root: &std::path::Path) -> std::io::Result<()> {
+    let marker = root.join(".filter-commit.json");
+    if !marker.try_exists()? { return Ok(()); }
+    let (token, undo): (String, Vec<FilterUndo>) = serde_json::from_slice(&fs::read(&marker)?)?;
+    let uuid = Uuid::parse_str(&token).map_err(std::io::Error::other)?;
+    let dir = root.join(format!(".filter-update-{uuid}"));
+    let settings = crate::config::store::settings_path(root);
+    let committed = if settings.try_exists()? {
+        let text = fs::read_to_string(settings)?;
+        let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+        value.get("filterCommit").and_then(serde_json::Value::as_str) == Some(token.as_str())
+    } else { false };
+    if !committed {
+        for item in undo.iter().rev() {
+            if !valid_filter_id(&item.id) { return Err(std::io::Error::other("Invalid filter ID")); }
+            let target = root.join("filters").join(format!("{}.txt", item.id));
+            if let Some(name) = &item.backup {
+                let backup = Uuid::parse_str(name).map_err(std::io::Error::other)?;
+                let temp = dir.join("restore.tmp");
+                fs::copy(dir.join(format!("{backup}.bak")), &temp)?;
+                replace_subscription_file(&temp, &target).map_err(std::io::Error::other)?;
+            } else if target.try_exists()? {
+                fs::remove_file(target)?;
+            }
+        }
+    }
+    fs::remove_file(marker)?;
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+struct FilterStage {
+    dir: std::path::PathBuf,
+    token: String,
+    undo: Vec<FilterUndo>,
+    armed: bool,
+}
+
+impl FilterStage {
+    fn new(st: &AppState) -> Self {
+        Self::in_dir(&st.data_dir)
+    }
+
+    fn in_dir(root: &std::path::Path) -> Self {
+        let token = Uuid::new_v4().to_string();
+        Self {
+            dir: root.join(format!(".filter-update-{token}")),
+            token,
+            undo: Vec::new(),
+            armed: false,
+        }
+    }
+
+    fn install(&mut self, root: &std::path::Path, id: &str) -> Result<(), String> {
+        if !valid_filter_id(id) { return Err("Invalid filter ID".into()); }
+        let name = format!("{id}.txt");
+        let target = root.join("filters").join(&name);
+        let incoming = self.dir.join("filters").join(name);
+        let backup = if target.try_exists().map_err(|e| e.to_string())? {
+            let key = Uuid::new_v4().to_string();
+            let path = self.dir.join(format!("{key}.bak"));
+            fs::copy(&target, &path).map_err(|e| e.to_string())?;
+            Some(key)
+        } else {
+            None
+        };
+        self.undo.push(FilterUndo { id: id.into(), backup });
+        let journal = serde_json::to_string(&(&self.token, &self.undo)).map_err(|e| e.to_string())?;
+        write_file_atomically(&root.join(".filter-commit.json"), &journal)?;
+        self.armed = true;
+        replace_subscription_file(&incoming, &target)
+    }
+}
+
+impl Drop for FilterStage {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(err) = recover_locked(self.dir.parent().unwrap()) {
+                tracing::error!(stage=?self.dir, "Filter recovery pending: {err}");
+            }
+        } else {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+struct ThreatUpdate {
+    url: String,
+    domains: std::collections::HashSet<String>,
+}
+
+fn stage_threat(stage: &FilterStage, url: String, text: &str) -> Result<ThreatUpdate, String> {
+    let domains = crate::engine::browsing_security::BrowsingSecurityEngine::prepare_feed(text)?;
+    write_file_atomically(&stage.dir.join("filters/threats.txt"), text)?;
+    Ok(ThreatUpdate { url, domains })
+}
+
 fn merge_filter_updates_and_reload(
     st: &AppState,
     updates: Vec<FilterSubscription>,
-    adblock_succeeded: usize,
-    threat_update: Option<(usize, String)>,
+    stage: FilterStage,
+    threat_update: Option<ThreatUpdate>,
+    adding: bool,
 ) -> Result<(), String> {
+    let _write = st.settings_write.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = filter_commit_lock(&st.data_dir)?;
+    recover_locked(&st.data_dir).map_err(|e| e.to_string())?;
+    // Roll back before the writer lock is released.
+    let mut stage = stage;
     let mut fresh_cfg = st.snapshot_settings();
+    let mut reload = false;
     for updated in updates {
-        if let Some(sub) = fresh_cfg
+        if adding {
+            fresh_cfg.ad_blocker.subscriptions.push(updated.clone());
+        }
+        let sub = fresh_cfg
             .ad_blocker
             .subscriptions
             .iter_mut()
-            .find(|s| s.id == updated.id)
-        {
-            sub.rule_count = updated.rule_count;
-            sub.last_updated = updated.last_updated;
-            sub.last_error = updated.last_error;
+            .find(|s| s.id == updated.id && s.url == updated.url && s.builtin == updated.builtin)
+            .ok_or("下载期间订阅已移除或源地址已改变，请重新更新")?;
+        if updated.last_error.is_none() && !sub.builtin && !sub.url.starts_with("builtin://") {
+            stage.install(&st.data_dir, &sub.id)?;
+            reload |= sub.enabled;
         }
+        sub.rule_count = updated.rule_count;
+        sub.last_updated = updated.last_updated;
+        sub.last_error = updated.last_error;
     }
-    if let Some((count, ts)) = threat_update {
-        fresh_cfg.browsing_security.threat_count = count;
-        fresh_cfg.browsing_security.last_updated = Some(ts);
+    if let Some(feed) = &threat_update {
+        if fresh_cfg.browsing_security.threat_list_url != feed.url {
+            return Err("下载期间威胁库地址已改变，请重新更新".into());
+        }
+        stage.install(&st.data_dir, "threats")?;
+        fresh_cfg.browsing_security.threat_count = feed.domains.len();
+        fresh_cfg.browsing_security.last_updated = Some(Utc::now().to_rfc3339());
     }
-    st.save_light(fresh_cfg, false)?;
-    if adblock_succeeded > 0 {
-        st.force_reload_adblock();
+    let prepared = reload.then(|| crate::engine::adblock_engine::AdblockManager::new(&fresh_cfg, &st.data_dir));
+    if stage.armed { fresh_cfg.filter_commit = Some(stage.token.clone()); }
+    st.save_light_locked(fresh_cfg, false)?;
+    if let Some(feed) = threat_update { st.browsing_security.publish_feed(feed.domains); }
+    if let Some(engine) = prepared {
+        st.adblock.publish_prepared(engine);
     }
     Ok(())
 }
@@ -393,19 +532,18 @@ pub async fn refresh_all_filters_shared(
 
     let mut summary = FilterUpdateSummary::default();
     summary.attempted += targets.len();
+    let stage = FilterStage::new(st);
     let results =
-        download_subscriptions_concurrent(targets, &st.data_dir, proxy_url.as_deref(), 4).await;
-    let mut adblock_succeeded = 0usize;
+        download_subscriptions_concurrent(targets, &stage.dir, proxy_url.as_deref(), 4).await;
     let mut updates = Vec::with_capacity(results.len());
     for (sub, ok) in results {
         if ok {
-            adblock_succeeded += 1;
             summary.succeeded += 1;
         }
         updates.push(sub);
     }
 
-    let mut threat_update: Option<(usize, String)> = None;
+    let mut threat_update = None;
     if include_threats
         && cfg.browsing_security.enabled
         && cfg.browsing_security.threat_list_url.starts_with("https://")
@@ -416,14 +554,13 @@ pub async fn refresh_all_filters_shared(
         let url = cfg.browsing_security.threat_list_url.clone();
         match download_text_direct(&url, proxy_url.as_deref()).await {
             Ok(text) => {
-                let target = st.data_dir.join("filters").join("threats.txt");
-                if let Err(err) = write_file_atomically(&target, &text) {
-                    tracing::warn!("Failed to write threat feed atomically: {err}");
-                } else {
-                    let count = st.browsing_security.reload(&st.data_dir);
-                    threat_update = Some((count, Utc::now().to_rfc3339()));
-                    summary.threat_updated = true;
-                    summary.succeeded += 1;
+                match stage_threat(&stage, url, &text) {
+                    Ok(feed) => {
+                        threat_update = Some(feed);
+                        summary.threat_updated = true;
+                        summary.succeeded += 1;
+                    }
+                    Err(err) => tracing::warn!("Threat feed rejected: {err}"),
                 }
             }
             Err(err) => {
@@ -435,7 +572,7 @@ pub async fn refresh_all_filters_shared(
     if !updates.is_empty() || threat_update.is_some() {
         let st_work = st.clone();
         tokio::task::spawn_blocking(move || {
-            merge_filter_updates_and_reload(&st_work, updates, adblock_succeeded, threat_update)
+            merge_filter_updates_and_reload(&st_work, updates, stage, threat_update, false)
         })
         .await
         .map_err(|e| format!("重载规则失败: {e}"))??;
@@ -459,12 +596,11 @@ pub async fn update_single_filter(
         .find(|s| s.id == id)
         .cloned()
     {
-        let ok = download_subscription(&mut sub, &state.data_dir, proxy_url.as_deref())
-            .await
-            .is_ok();
+        let stage = FilterStage::new(&state);
+        let _ = download_subscription(&mut sub, &stage.dir, proxy_url.as_deref()).await;
         let st = state.inner().clone();
         tokio::task::spawn_blocking(move || {
-            merge_filter_updates_and_reload(&st, vec![sub], usize::from(ok), None)
+            merge_filter_updates_and_reload(&st, vec![sub], stage, None, false)
         })
         .await
         .map_err(|e| format!("重载规则失败: {e}"))??;
@@ -589,21 +725,16 @@ pub async fn update_browsing_security(
 
 #[tauri::command]
 pub async fn update_threat_list(state: State<'_, AppState>) -> Result<DashboardSnapshot, String> {
+    let _guard = state.filter_update_lock.lock().await;
     let cfg = state.snapshot_settings();
     let url = cfg.browsing_security.threat_list_url.clone();
-    if url.starts_with("http") {
-        let proxy_url = active_internal_proxy_url(&cfg);
-        let text = download_text_direct(&url, proxy_url.as_deref()).await?;
-        let target = state.data_dir.join("filters").join("threats.txt");
-        write_file_atomically(&target, &text)?;
-    }
+    let proxy_url = active_internal_proxy_url(&cfg);
+    let text = download_text_direct(&url, proxy_url.as_deref()).await?;
     let st = state.inner().clone();
     run_blocking(move || {
-        let count = st.browsing_security.reload(&st.data_dir);
-        let mut fresh_cfg = st.snapshot_settings();
-        fresh_cfg.browsing_security.threat_count = count;
-        fresh_cfg.browsing_security.last_updated = Some(Utc::now().to_rfc3339());
-        st.save_light(fresh_cfg, false)?;
+        let stage = FilterStage::new(&st);
+        let feed = stage_threat(&stage, url, &text)?;
+        merge_filter_updates_and_reload(&st, vec![], stage, Some(feed), false)?;
         Ok(build_dashboard_snapshot(&st))
     })
     .await
@@ -1245,6 +1376,91 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn killed_filter_writer_recovers_files_and_commit_marker() {
+        const CHILD: &str = "ADGOD_CRASH_TEST_UUID";
+        if let Ok(id) = std::env::var(CHILD) {
+            let root = std::env::temp_dir().join(format!("adgod_kill_{}", Uuid::parse_str(&id).unwrap()));
+            let _lock = filter_commit_lock(&root).unwrap();
+            let mut stage = FilterStage::in_dir(&root);
+            for name in ["base", "threats"] {
+                write_file_atomically(&stage.dir.join(format!("filters/{name}.txt")), "new.example").unwrap();
+                stage.install(&root, name).unwrap();
+                if root.join("first-only").exists() { break; }
+            }
+            if root.join("commit").exists() {
+                crate::config::store::save_settings(&root, &AppSettings {
+                    filter_commit: Some(stage.token.clone()), ..Default::default()
+                }).unwrap();
+            }
+            fs::write(root.join("ready"), []).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            panic!("parent failed to stop child");
+        }
+        for point in ["first-only", "both", "commit"] {
+            let id = Uuid::new_v4();
+            let root = std::env::temp_dir().join(format!("adgod_kill_{id}"));
+            fs::create_dir_all(root.join("filters")).unwrap();
+            let base = root.join("filters/base.txt");
+            let threats = root.join("filters/threats.txt");
+            fs::write(&base, "old.example").unwrap();
+            fs::write(root.join(point), []).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "commands::tests::killed_filter_writer_recovers_files_and_commit_marker"])
+                .env(CHILD, id.to_string()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let start = std::time::Instant::now();
+            while !root.join("ready").exists() && start.elapsed().as_secs() < 15 {
+                assert!(child.try_wait().unwrap().is_none(), "fixture exited early");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+            assert!(root.join("ready").exists());
+            assert_eq!(fs::read_to_string(&base).unwrap(), "new.example");
+            recover_filter_update(&root).unwrap();
+            assert_eq!(fs::read_to_string(base).unwrap(), if point == "commit" { "new.example" } else { "old.example" });
+            assert_eq!(threats.exists(), point == "commit");
+            assert!(!root.join(".filter-commit.json").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_filter_commit_recovers_idempotently_and_keeps_committed_files() {
+        let root = std::env::temp_dir().join(format!("adgod_recover_{}", Uuid::new_v4()));
+        let token = Uuid::new_v4().to_string();
+        let dir = root.join(format!(".filter-update-{token}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(root.join("filters")).unwrap();
+        let target = root.join("filters/base.txt");
+        let added = root.join("filters/new.txt");
+        let marker = root.join(".filter-commit.json");
+        let backup = Uuid::new_v4().to_string();
+        let journal = serde_json::to_vec(&(&token, vec![
+            FilterUndo { id: "base".into(), backup: Some(backup.clone()) },
+            FilterUndo { id: "new".into(), backup: None },
+        ])).unwrap();
+        fs::write(&target, "updated").unwrap();
+        fs::write(&added, "added").unwrap();
+        fs::write(&marker, &journal).unwrap();
+        assert!(recover_filter_update(&root).is_err());
+        assert!(!added.exists() && marker.exists());
+        fs::write(dir.join(format!("{backup}.bak")), "original").unwrap();
+        recover_filter_update(&root).unwrap();
+        recover_filter_update(&root).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert!(!marker.exists() && !dir.exists());
+        fs::write(&target, "committed").unwrap();
+        fs::write(&marker, journal).unwrap();
+        crate::config::store::save_settings(&root, &AppSettings {
+            filter_commit: Some(token), ..Default::default()
+        }).unwrap();
+        recover_filter_update(&root).unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "committed");
+        assert!(!marker.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn merge_filter_updates_reloads_engine_without_clobbering_allowlist() {
         let tmp = std::env::temp_dir().join(format!("adgod_cmd_merge_{}", Uuid::new_v4()));
         fs::create_dir_all(tmp.join("filters")).unwrap();
@@ -1299,16 +1515,21 @@ mod tests {
             bridge: BridgeServer::new(),
             connected_extensions: Arc::new(DashMap::new()),
             filter_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            settings_write: Default::default(),
             log_bus,
             stats_db,
         };
 
         // Write updated subscription file & simulate a concurrent allowlist edit.
-        fs::write(
-            tmp.join("filters").join(format!("{sub_id}.txt")),
-            "||newly-updated-ad.example^\n",
-        )
-        .unwrap();
+        let target = tmp.join("filters").join(format!("{sub_id}.txt"));
+        fs::write(&target, "||old.example^\n").unwrap();
+        state.force_reload_adblock();
+        let stage_update = || {
+            let stage = FilterStage::new(&state);
+            write_file_atomically(&stage.dir.join("filters").join(format!("{sub_id}.txt")),
+                "||newly-updated-ad.example^\n").unwrap();
+            stage
+        };
         let mut concurrent_cfg = state.snapshot_settings();
         concurrent_cfg.ad_blocker.allowlist.push("keep-me.example".into());
         state.save_light(concurrent_cfg, false).unwrap();
@@ -1326,7 +1547,29 @@ mod tests {
             last_updated: Some(ts.clone()),
             last_error: None,
         };
-        merge_filter_updates_and_reload(&state, vec![updated_sub], 1, None).unwrap();
+        let stage = stage_update();
+        let dir = stage.dir.clone();
+        let feed_url = state.snapshot_settings().browsing_security.threat_list_url;
+        let threat_path = tmp.join("filters/threats.txt");
+        fs::write(&threat_path, "old-threat.example").unwrap();
+        state.browsing_security.reload(&tmp);
+        assert!(stage_threat(&stage, feed_url.clone(), "<html>error</html>").is_err());
+        let feed = stage_threat(&stage, feed_url.clone(), "new-threat.example").unwrap();
+        fs::create_dir(tmp.join("settings.json.tmp")).unwrap();
+        assert!(merge_filter_updates_and_reload(&state, vec![updated_sub.clone()], stage, Some(feed), false).is_err());
+        assert_eq!(fs::read_to_string(&threat_path).unwrap(), "old-threat.example");
+        assert!(state.browsing_security.is_threat("old-threat.example"));
+        assert!(!state.browsing_security.is_threat("new-threat.example"));
+        assert!(!dir.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "||old.example^\n");
+        assert!(state.adblock.check_request("https://old.example/ad.js", "https://news.example/", "script", "GET", "news.example", "old.example").blocked);
+        assert!(state.snapshot_settings().ad_blocker.subscriptions.last().unwrap().last_updated.is_none());
+        fs::remove_dir(tmp.join("settings.json.tmp")).unwrap();
+        let stage = stage_update();
+        let feed = stage_threat(&stage, feed_url, "new-threat.example").unwrap();
+        merge_filter_updates_and_reload(&state, vec![updated_sub], stage, Some(feed), false).unwrap();
+        assert!(state.browsing_security.is_threat("new-threat.example"));
+        assert!(!state.browsing_security.is_threat("old-threat.example"));
 
         let after = state.snapshot_settings();
         assert!(after.ad_blocker.allowlist.iter().any(|d| d == "keep-me.example"));

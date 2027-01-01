@@ -1,8 +1,9 @@
 param(
-    [ValidateRange(1,30)][int]$Minutes = 10,
+    [ValidateRange(1,480)][int]$Minutes = 10,
     [switch]$Release,
     [ValidateSet('http','mixed')][string]$Scenario = 'http',
-    [ValidateRange(1,360)][int]$Rounds
+    [ValidateRange(1,5760)][int]$Rounds,
+    [ValidateRange(1,600)][int]$SampleTimeoutSeconds = 90
 )
 $ErrorActionPreference = 'Stop'
 
@@ -129,7 +130,15 @@ $runStatus = 'failed'
 $runError = $null
 try {
     $proc = [Diagnostics.Process]::Start($start)
-    while ($null -ne ($line = $proc.StandardError.ReadLine())) {
+    $deadline = $clock.ElapsedMilliseconds + 1000 * $SampleTimeoutSeconds
+    while ($true) {
+        $remaining = $deadline - $clock.ElapsedMilliseconds
+        $read = $proc.StandardError.ReadLineAsync()
+        if ($remaining -le 0 -or !$read.Wait([int]$remaining)) {
+            throw "No sample or EOF within $SampleTimeoutSeconds seconds after round $n"
+        }
+        $line = $read.Result
+        if ($null -eq $line) { break }
         if (!$line.StartsWith('sample ')) { Write-Host $line; continue }
         $s = ConvertFrom-Json $line.Substring(7)
         $n++
@@ -201,8 +210,9 @@ try {
         $row['statsDbFlushCommits'] = Get-PropValue $statsDb 'flushCommits'
         $row['statsDbFlushFailures'] = Get-PropValue $statsDb 'flushFailures'
         [pscustomobject]$row | Export-Csv @csvParams
+        $deadline = $clock.ElapsedMilliseconds + 1000 * $SampleTimeoutSeconds
     }
-    $proc.WaitForExit()
+    if (!$proc.WaitForExit(15000)) { throw 'Test process did not exit after EOF' }
     $exitCode = $proc.ExitCode
     if ($exitCode -ne 0 -or $n -ne $totalRounds) { throw "Incomplete run: $n/$totalRounds" }
     $runStatus = 'passed'
@@ -212,7 +222,7 @@ try {
 } finally {
     $clock.Stop()
     if ($null -ne $proc) {
-        if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+        if (!$proc.HasExited) { $proc.Kill(); [void]$proc.WaitForExit(5000) }
         if ($null -eq $exitCode -and $proc.HasExited) { $exitCode = $proc.ExitCode }
         $proc.Dispose()
     }
@@ -241,6 +251,7 @@ try {
         rounds = [ordered]@{
             minutes   = if ($roundsOverride) { $null } else { $Minutes }
             expected  = $totalRounds
+            sampleTimeoutSeconds = $SampleTimeoutSeconds
             completed = $n
         }
         result = [ordered]@{
