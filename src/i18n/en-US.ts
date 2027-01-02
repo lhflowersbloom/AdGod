@@ -454,7 +454,7 @@ export const enUS: Dict = {
     resetProxyDesc: "Clear Windows system proxy settings immediately to restore direct connectivity.",
     dataDir: "Data Directory",
     aboutTitle: "AdGod for Windows",
-    aboutVersion: "Version 1.4.0 · Built with Tauri, Rust, and React",
+    aboutVersion: "Version 1.5.0 · Built with Tauri, Rust, and React",
   },
   assistantConfirm: {
     title: "Confirm Web Assistant Change",
