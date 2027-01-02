@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   ShieldBan,
   EyeOff,
@@ -7,15 +8,18 @@ import {
   AlertTriangle,
   BarChart3,
   Loader2,
+  Download,
 } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type { Dict } from "../i18n/zh-CN";
-import type { DashboardSnapshot, PageId } from "../types/ipc";
+import type { AppUpdateInfo, DashboardSnapshot, PageId } from "../types/ipc";
 import { formatBytes, formatNumber } from "../types/ipc";
 import { FluentToggle } from "../components/FluentToggle";
 
 interface HomePageProps {
   dict: Dict;
   snapshot: DashboardSnapshot;
+  appUpdate: AppUpdateInfo | null;
   protectionTransition: "enabling" | "disabling" | null;
   onToggleProtection: (next: boolean) => void;
   onInstallCa: () => void;
@@ -26,15 +30,21 @@ interface HomePageProps {
 export function HomePage({
   dict,
   snapshot,
+  appUpdate,
   protectionTransition,
   onToggleProtection,
   onInstallCa,
   onReclaimProxy,
   onNavigate,
 }: HomePageProps) {
+  const [dismissedVersion, setDismissedVersion] = useState<string | null>(null);
   const { settings, certStatus, stats24h, chainedUpstream } = snapshot;
   const ov = stats24h.overview;
   const protectedOn = settings.protectionEnabled;
+  const showUpdate =
+    !!appUpdate?.updateAvailable &&
+    !!appUpdate.latestVersion &&
+    appUpdate.latestVersion !== dismissedVersion;
 
   const statusModules = [
     {
@@ -68,6 +78,41 @@ export function HomePage({
   return (
     <div className={`ag-home${protectedOn ? " protected" : ""}`}>
       <div className="ag-home-center">
+        {showUpdate && appUpdate?.latestVersion && (
+          <div
+            className="inline-row"
+            style={{
+              gap: 8,
+              padding: "7px 12px",
+              marginBottom: 14,
+              borderRadius: "var(--radius-md)",
+              background: "var(--accent-soft)",
+              border: "1px solid var(--accent)",
+              flexWrap: "wrap",
+            }}
+          >
+            <Download size={14} style={{ color: "var(--accent)" }} />
+            <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+              {dict.update.available.replace("{version}", appUpdate.latestVersion)}
+            </span>
+            {appUpdate.releaseUrl && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => void openUrl(appUpdate.releaseUrl!)}
+              >
+                {dict.update.openRelease}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setDismissedVersion(appUpdate.latestVersion)}
+            >
+              {dict.update.dismiss}
+            </button>
+          </div>
+        )}
         <div className="ag-status-icons">
           {statusModules.map((m) => {
             const Icon = m.icon;

@@ -1,8 +1,10 @@
+pub mod app_update;
 pub mod commands;
 pub mod config;
 pub mod dns;
 pub mod engine;
 pub mod proxy;
+pub mod self_check;
 pub mod state;
 pub mod system;
 pub mod telemetry;
@@ -473,6 +475,13 @@ pub fn run() {
             commands::update_outbound_proxy,
             commands::detect_local_proxy,
             commands::test_upstream_proxy,
+            commands::get_proxy_auth_status,
+            commands::save_proxy_credentials,
+            commands::clear_proxy_credentials,
+            commands::check_app_update,
+            commands::run_self_check,
+            commands::get_coexistence_guide,
+            commands::get_rule_explain,
             commands::export_config_backup,
             commands::import_config_backup,
             commands::reclaim_system_proxy,

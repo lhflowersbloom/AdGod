@@ -1,4 +1,5 @@
 use crate::config::models::{AppSettings, FilterCategory};
+use crate::engine::filter_history::{load_history, FilterUpdateDiff};
 use adblock::engine::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request as AdblockRequest;
@@ -23,6 +24,39 @@ pub struct AdblockRuleStats {
     pub network_rules: usize,
     pub cosmetic_rules: usize,
     pub skipped_rules: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSourceExplain {
+    pub name: String,
+    pub is_privacy: bool,
+    pub network_rules: usize,
+    pub cosmetic_rules: usize,
+    pub invalid_rules: usize,
+    pub invalid_samples: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleExplainReport {
+    pub stats: AdblockRuleStats,
+    pub sources: Vec<RuleSourceExplain>,
+    pub skipped_rules: usize,
+    #[serde(default)]
+    pub history: Vec<FilterUpdateDiff>,
+}
+
+const INVALID_SAMPLE_LIMIT: usize = 20;
+const INVALID_SAMPLE_CHARS: usize = 180;
+
+fn truncate_invalid_sample(line: &str) -> String {
+    let trimmed = line.trim();
+    let mut out: String = trimmed.chars().take(INVALID_SAMPLE_CHARS).collect();
+    if trimmed.chars().count() > INVALID_SAMPLE_CHARS {
+        out.push('…');
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -51,10 +85,12 @@ struct SnapshotMeta {
     #[serde(default)]
     rule_stats: AdblockRuleStats,
     source_meta: HashMap<usize, (String, bool)>,
+    #[serde(default)]
+    rule_sources: Vec<RuleSourceExplain>,
     domain_cosmetics: Vec<(Vec<String>, String, bool)>,
 }
 
-const SNAPSHOT_VERSION: &str = "v3";
+const SNAPSHOT_VERSION: &str = "v4";
 const SNAPSHOT_FILE_NAME: &str = ".engine_snapshot.bin";
 
 fn fnv1a_update(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
@@ -153,6 +189,7 @@ fn try_load_snapshot(data_dir: &Path, fingerprint: &str) -> Option<CompiledAdblo
         rule_count: meta.rule_count,
         rule_stats: meta.rule_stats,
         source_meta: meta.source_meta,
+        rule_sources: meta.rule_sources,
         domain_cosmetics: meta.domain_cosmetics,
     })
 }
@@ -188,6 +225,7 @@ fn save_snapshot(data_dir: &Path, fingerprint: &str, compiled: &CompiledAdblock)
         rule_count: compiled.rule_count,
         rule_stats: compiled.rule_stats.clone(),
         source_meta: compiled.source_meta.clone(),
+        rule_sources: compiled.rule_sources.clone(),
         domain_cosmetics: compiled.domain_cosmetics.clone(),
     };
     let Ok(meta_bytes) = serde_json::to_vec(&meta) else {
@@ -224,6 +262,7 @@ struct CompiledAdblock {
     rule_count: usize,
     rule_stats: AdblockRuleStats,
     source_meta: HashMap<usize, (String, bool)>, // source_index -> (filter_list_name, is_privacy)
+    rule_sources: Vec<RuleSourceExplain>,
     domain_cosmetics: Vec<(Vec<String>, String, bool)>, // (domains, selector, is_exception)
 }
 
@@ -294,6 +333,19 @@ impl AdblockManager {
 
     pub fn rule_stats(&self) -> AdblockRuleStats {
         self.inner.load().rule_stats.clone()
+    }
+
+    /// Human-readable explanation of the currently loaded rules: per-source
+    /// accepted counts, rejected/unsupported rule samples, and (when loaded by
+    /// the command layer) recent subscription update diffs.
+    pub fn rule_explain(&self, data_dir: &Path) -> RuleExplainReport {
+        let state = self.inner.load();
+        RuleExplainReport {
+            stats: state.rule_stats.clone(),
+            sources: state.rule_sources.clone(),
+            skipped_rules: state.rule_stats.skipped_rules,
+            history: load_history(data_dir),
+        }
     }
 
     pub(crate) fn publish_prepared(&self, prepared: Self) {
@@ -370,11 +422,38 @@ impl AdblockManager {
             cosmetic_rules,
             skipped_rules: total_rules.saturating_sub(accepted),
         };
+        let rule_sources: Vec<RuleSourceExplain> = debug_info
+            .source_info
+            .iter()
+            .enumerate()
+            .map(|(idx, info)| {
+                let (name, is_privacy) = source_meta
+                    .get(&idx)
+                    .cloned()
+                    .unwrap_or_else(|| (format!("规则源 #{}", idx + 1), false));
+                let invalid_lines = info.invalid_lines.len();
+                let invalid_samples: Vec<String> = info
+                    .invalid_lines
+                    .iter()
+                    .take(INVALID_SAMPLE_LIMIT)
+                    .map(|l| truncate_invalid_sample(l))
+                    .collect();
+                RuleSourceExplain {
+                    name,
+                    is_privacy,
+                    network_rules: info.network_filter_count as usize,
+                    cosmetic_rules: info.cosmetic_filter_count as usize,
+                    invalid_rules: (info.parse_error as usize).max(invalid_lines),
+                    invalid_samples,
+                }
+            })
+            .collect();
         let compiled = CompiledAdblock {
             engine,
             rule_count: total_rules,
             rule_stats,
             source_meta,
+            rule_sources,
             domain_cosmetics,
         };
         if include_external && (Self::has_downloaded_external_filters(settings, data_dir) || total_rules >= 500) {

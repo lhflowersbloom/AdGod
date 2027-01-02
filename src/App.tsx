@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { getDict } from "./i18n";
 import { useAdGod } from "./hooks/useAdGod";
@@ -9,16 +9,37 @@ import { Sidebar } from "./components/Sidebar";
 import { ToastHost } from "./components/ToastHost";
 import { AssistantConfirmModal } from "./components/AssistantConfirmModal";
 import { HomePage } from "./pages/HomePage";
-import { ProtectionPage } from "./pages/ProtectionPage";
-import { StatisticsPage } from "./pages/StatisticsPage";
-import { AppManagementPage } from "./pages/AppManagementPage";
-import { FilteringLogPage } from "./pages/FilteringLogPage";
-import { AdBlockerPage } from "./pages/AdBlockerPage";
-import { StealthModePage } from "./pages/StealthModePage";
-import { DnsProtectionPage } from "./pages/DnsProtectionPage";
-import { BrowsingSecurityPage } from "./pages/BrowsingSecurityPage";
-import { ExtensionsPage } from "./pages/ExtensionsPage";
-import { SettingsPage } from "./pages/SettingsPage";
+
+const ProtectionPage = lazy(() =>
+  import("./pages/ProtectionPage").then((m) => ({ default: m.ProtectionPage }))
+);
+const StatisticsPage = lazy(() =>
+  import("./pages/StatisticsPage").then((m) => ({ default: m.StatisticsPage }))
+);
+const AppManagementPage = lazy(() =>
+  import("./pages/AppManagementPage").then((m) => ({ default: m.AppManagementPage }))
+);
+const FilteringLogPage = lazy(() =>
+  import("./pages/FilteringLogPage").then((m) => ({ default: m.FilteringLogPage }))
+);
+const AdBlockerPage = lazy(() =>
+  import("./pages/AdBlockerPage").then((m) => ({ default: m.AdBlockerPage }))
+);
+const StealthModePage = lazy(() =>
+  import("./pages/StealthModePage").then((m) => ({ default: m.StealthModePage }))
+);
+const DnsProtectionPage = lazy(() =>
+  import("./pages/DnsProtectionPage").then((m) => ({ default: m.DnsProtectionPage }))
+);
+const BrowsingSecurityPage = lazy(() =>
+  import("./pages/BrowsingSecurityPage").then((m) => ({ default: m.BrowsingSecurityPage }))
+);
+const ExtensionsPage = lazy(() =>
+  import("./pages/ExtensionsPage").then((m) => ({ default: m.ExtensionsPage }))
+);
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage }))
+);
 
 export function App() {
   const [nav, setNav] = useState<{ entries: PageId[]; index: number }>({
@@ -120,10 +141,18 @@ export function App() {
         />
 
         <main className={`main-content${activePage === "home" ? " home-content" : ""}`}>
+          <Suspense
+            fallback={
+              <div className="ag-loading-bar" aria-hidden="true" style={{ marginTop: 24 }}>
+                <span />
+              </div>
+            }
+          >
           {activePage === "home" && (
             <HomePage
               dict={dict}
               snapshot={snap}
+              appUpdate={rg.appUpdate}
               protectionTransition={rg.protectionTransition}
               onToggleProtection={rg.toggleProtection}
               onInstallCa={rg.installRootCa}
@@ -171,11 +200,15 @@ export function App() {
               apps={rg.apps}
               isElevated={snap.isElevated}
               protectionEnabled={snap.settings.protectionEnabled}
+              coexistence={rg.coexistence}
               onRefresh={rg.refreshApps}
               onUpdateApp={rg.updateAppFiltering}
               onRemoveApp={rg.removeManagedApp}
               onRestartAsAdmin={rg.restartAsAdmin}
               onScanBypassingApps={rg.scanBypassingApps}
+              onLoadCoexistence={rg.loadCoexistence}
+              onReclaimProxy={rg.reclaimSystemProxy}
+              onNavigate={navigate}
             />
           )}
 
@@ -196,6 +229,8 @@ export function App() {
               dict={dict}
               adBlocker={snap.settings.adBlocker}
               adRuleStats={snap.adRuleStats}
+              ruleExplain={rg.ruleExplain}
+              onLoadRuleExplain={rg.loadRuleExplain}
               onSetEnabled={rg.setAdBlockerEnabled}
               onToggleSub={rg.toggleSubscription}
               onAddSub={rg.addSubscription}
@@ -285,8 +320,16 @@ export function App() {
               onEmergencyResetProxy={rg.emergencyResetProxy}
               onRestartAsAdmin={rg.restartAsAdmin}
               onReclaimProxy={rg.reclaimSystemProxy}
+              appUpdate={rg.appUpdate}
+              onCheckUpdate={rg.checkAppUpdate}
+              selfCheck={rg.selfCheck}
+              onRunSelfCheck={rg.runSelfCheck}
+              proxyAuth={rg.proxyAuth}
+              onSaveProxyCredentials={rg.saveProxyCredentials}
+              onClearProxyCredentials={rg.clearProxyCredentials}
             />
           )}
+          </Suspense>
         </main>
       </div>
 

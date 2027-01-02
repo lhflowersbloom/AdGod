@@ -3,9 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AppSettings,
+  AppUpdateInfo,
   BrowsingSecuritySettings,
   BypassingAppInfo,
   CertStatus,
+  CoexistenceGuide,
   ConfigImportResult,
   DashboardSnapshot,
   DnsServerPreset,
@@ -17,6 +19,9 @@ import type {
   OutboundProxySettings,
   PageId,
   PendingAssistantAction,
+  ProxyAuthStatus,
+  RuleExplainReport,
+  SelfCheckReport,
   StatisticsBundle,
   StealthSettings,
   TempBypassEntry,
@@ -45,6 +50,11 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     "enabling" | "disabling" | null
   >(null);
   const [loading, setLoading] = useState(true);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
+  const [selfCheck, setSelfCheck] = useState<SelfCheckReport | null>(null);
+  const [proxyAuth, setProxyAuth] = useState<ProxyAuthStatus | null>(null);
+  const [ruleExplain, setRuleExplain] = useState<RuleExplainReport | null>(null);
+  const [coexistence, setCoexistence] = useState<CoexistenceGuide | null>(null);
 
   const pushToast = useCallback((text: string, kind: "ok" | "err" | "info" = "ok") => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -92,12 +102,117 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     }
   }, []);
 
+  const checkAppUpdate = useCallback(
+    async (force: boolean) => {
+      try {
+        const info = await invoke<AppUpdateInfo>("check_app_update", { force });
+        setAppUpdate(info);
+        if (force) {
+          if (info.updateAvailable && info.latestVersion) {
+            pushToast(`发现新版本 v${info.latestVersion}`, "ok");
+          } else {
+            pushToast(`当前已是最新版本（v${info.currentVersion}）`, "ok");
+          }
+        }
+        return info;
+      } catch (e) {
+        if (force) pushToast(`检查更新失败: ${e}`, "err");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  const loadProxyAuth = useCallback(async () => {
+    try {
+      const status = await invoke<ProxyAuthStatus>("get_proxy_auth_status");
+      setProxyAuth(status);
+      return status;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const runSelfCheck = useCallback(async () => {
+    try {
+      const report = await invoke<SelfCheckReport>("run_self_check");
+      setSelfCheck(report);
+      return report;
+    } catch (e) {
+      pushToast(String(e), "err");
+      return null;
+    }
+  }, [pushToast]);
+
+  const saveProxyCredentials = useCallback(
+    async (username: string, password: string) => {
+      try {
+        const status = await invoke<ProxyAuthStatus>("save_proxy_credentials", {
+          username,
+          password,
+        });
+        setProxyAuth(status);
+        pushToast("代理凭据已加密保存并应用", "ok");
+        return status;
+      } catch (e) {
+        pushToast(String(e), "err");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  const clearProxyCredentials = useCallback(async () => {
+    try {
+      const status = await invoke<ProxyAuthStatus>("clear_proxy_credentials");
+      setProxyAuth(status);
+      pushToast("已清除保存的代理凭据", "ok");
+      return status;
+    } catch (e) {
+      pushToast(String(e), "err");
+      return null;
+    }
+  }, [pushToast]);
+
+  const loadRuleExplain = useCallback(async () => {
+    try {
+      const report = await invoke<RuleExplainReport>("get_rule_explain");
+      setRuleExplain(report);
+      return report;
+    } catch (e) {
+      pushToast(String(e), "err");
+      return null;
+    }
+  }, [pushToast]);
+
+  const loadCoexistence = useCallback(async () => {
+    try {
+      const guide = await invoke<CoexistenceGuide>("get_coexistence_guide");
+      setCoexistence(guide);
+      return guide;
+    } catch (e) {
+      pushToast(String(e), "err");
+      return null;
+    }
+  }, [pushToast]);
+
   useEffect(() => {
     refreshDashboard();
     refreshLogs();
     refreshApps();
     refreshPendingAssistantActions();
-  }, [refreshDashboard, refreshLogs, refreshApps, refreshPendingAssistantActions]);
+    void checkAppUpdate(false);
+  }, [
+    refreshDashboard,
+    refreshLogs,
+    refreshApps,
+    refreshPendingAssistantActions,
+    checkAppUpdate,
+  ]);
+
+  useEffect(() => {
+    void loadProxyAuth();
+  }, [loadProxyAuth, dashboard?.settings.outboundProxy.manualProxy]);
 
   useEffect(() => {
     logsPausedRef.current = logsPaused;
@@ -749,5 +864,17 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     scanBypassingApps,
     pendingAssistantActions,
     resolveAssistantAction,
+    appUpdate,
+    checkAppUpdate,
+    selfCheck,
+    runSelfCheck,
+    proxyAuth,
+    loadProxyAuth,
+    saveProxyCredentials,
+    clearProxyCredentials,
+    ruleExplain,
+    loadRuleExplain,
+    coexistence,
+    loadCoexistence,
   };
 }

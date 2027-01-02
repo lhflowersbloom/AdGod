@@ -92,11 +92,19 @@ impl OutboundTarget {
         } else {
             self.host.clone()
         };
-        match (&self.username, &self.password) {
-            (Some(u), Some(p)) if !u.is_empty() => {
+        let (username, password) = match (&self.username, &self.password) {
+            (Some(u), Some(p)) if !u.is_empty() => (
+                Some(encode_userinfo(u)),
+                Some(encode_userinfo(p)),
+            ),
+            (Some(u), None) if !u.is_empty() => (Some(encode_userinfo(u)), None),
+            _ => (None, None),
+        };
+        match (&username, &password) {
+            (Some(u), Some(p)) => {
                 format!("{scheme}://{u}:{p}@{host_fmt}:{}", self.port)
             }
-            (Some(u), None) if !u.is_empty() => format!("{scheme}://{u}@{host_fmt}:{}", self.port),
+            (Some(u), None) => format!("{scheme}://{u}@{host_fmt}:{}", self.port),
             _ => format!("{scheme}://{host_fmt}:{}", self.port),
         }
     }
@@ -140,12 +148,24 @@ pub fn is_lan_or_loopback(host: &str) -> bool {
     false
 }
 
+fn encode_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 pub fn resolve_active_target(settings: &AppSettings) -> Option<OutboundTarget> {
     let ob = &settings.outbound_proxy;
     let self_host = &settings.network.proxy_host;
     let self_port = settings.network.proxy_port;
 
-    let candidate = if !ob.manual_proxy.trim().is_empty() {
+    let mut candidate = if !ob.manual_proxy.trim().is_empty() {
         OutboundTarget::parse_uri(&ob.manual_proxy).ok()
     } else if ob.auto_chain {
         ob.auto_detected_proxy
@@ -158,6 +178,8 @@ pub fn resolve_active_target(settings: &AppSettings) -> Option<OutboundTarget> {
     if candidate.is_self_loop(self_host, self_port) {
         return None;
     }
+    // Attach DPAPI-stored credentials only when the URI itself carries none.
+    crate::proxy::credentials::apply_to_target(&mut candidate);
     Some(candidate)
 }
 
@@ -699,5 +721,250 @@ mod tests {
         assert_eq!(&reply, b"OK");
         server.await.unwrap();
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    static CREDENTIAL_E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn read_http_headers(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") && buf.len() < 8192 {
+            stream.read_exact(&mut byte).await.unwrap();
+            buf.push(byte[0]);
+        }
+        String::from_utf8(buf).unwrap()
+    }
+
+    async fn socks5_auth_exchange(
+        stream: &mut TcpStream,
+        expected_user: &str,
+        expected_pass: &str,
+    ) -> bool {
+        let mut greeting = [0u8; 2];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting[0], 0x05);
+        let mut methods = vec![0u8; greeting[1] as usize];
+        stream.read_exact(&mut methods).await.unwrap();
+        assert!(methods.contains(&0x02), "client must offer username/password auth");
+        stream.write_all(&[0x05, 0x02]).await.unwrap();
+
+        let mut version = [0u8; 1];
+        stream.read_exact(&mut version).await.unwrap();
+        assert_eq!(version[0], 0x01);
+        let mut user_len = [0u8; 1];
+        stream.read_exact(&mut user_len).await.unwrap();
+        let mut user = vec![0u8; user_len[0] as usize];
+        stream.read_exact(&mut user).await.unwrap();
+        let mut pass_len = [0u8; 1];
+        stream.read_exact(&mut pass_len).await.unwrap();
+        let mut pass = vec![0u8; pass_len[0] as usize];
+        stream.read_exact(&mut pass).await.unwrap();
+        let ok = user == expected_user.as_bytes() && pass == expected_pass.as_bytes();
+        stream.write_all(&[0x01, if ok { 0x00 } else { 0x01 }]).await.unwrap();
+        ok
+    }
+
+    #[test]
+    fn reqwest_url_percent_encodes_special_credentials() {
+        let target = OutboundTarget {
+            protocol: OutboundProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: 7890,
+            username: Some("alice".into()),
+            password: Some("p@ss:w/ord#?%".into()),
+            label: "http://127.0.0.1:7890".into(),
+        };
+        let url = target.to_reqwest_url();
+        assert_eq!(url, "http://alice:p%40ss%3Aw%2Ford%23%3F%25@127.0.0.1:7890");
+        let parsed = Url::parse(&url).unwrap();
+        assert_eq!(parsed.username(), "alice");
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn http_connect_uses_dpapi_stored_credentials_end_to_end() {
+        let _guard = CREDENTIAL_E2E_LOCK.lock().await;
+        let tmp = std::env::temp_dir().join(format!("adgod-proxy-http-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let password = "p@ss:w/ord#?%";
+        let server = tokio::spawn(async move {
+            // First connection: credentials supplied via DPAPI store.
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let headers = read_http_headers(&mut tcp).await;
+            assert!(headers.starts_with("CONNECT 127.0.0.1:443 HTTP/1.1\r\n"));
+            let auth_line = headers
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("proxy-authorization:"))
+                .expect("HTTP CONNECT must send Proxy-Authorization");
+            let token = auth_line.split_whitespace().nth(2).unwrap();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(token)
+                .unwrap();
+            assert_eq!(decoded, format!("alice:{password}").as_bytes());
+            tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut payload = [0u8; 4];
+            tcp.read_exact(&mut payload).await.unwrap();
+            tcp.write_all(&payload).await.unwrap();
+
+            // Second connection: after clearing stored credentials, no header is sent.
+            let (mut tcp2, _) = listener.accept().await.unwrap();
+            let headers2 = read_http_headers(&mut tcp2).await;
+            assert!(
+                !headers2.to_ascii_lowercase().contains("proxy-authorization:"),
+                "cleared credentials must not be sent"
+            );
+            tcp2.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let label = format!("http://{addr}");
+        let mut cfg = AppSettings::default();
+        cfg.outbound_proxy.manual_proxy = label.clone();
+        cfg.outbound_proxy.bypass_lan = false;
+        cfg.outbound_proxy.fallback_to_direct = false;
+
+        crate::proxy::credentials::save(&tmp, &label, "alice", password).unwrap();
+        let target = resolve_active_target(&cfg).unwrap();
+        assert_eq!(target.username.as_deref(), Some("alice"));
+        assert_eq!(target.password.as_deref(), Some(password));
+        assert!(!target.to_reqwest_url().contains("p@ss"));
+
+        let (mut tunnel, proxied) = connect_tcp_for_host("127.0.0.1", 443, &cfg)
+            .await
+            .unwrap();
+        assert!(proxied, "connection must go through the authenticated proxy");
+        tunnel.write_all(b"ping").await.unwrap();
+        tunnel.flush().await.unwrap();
+        let mut echo = [0u8; 4];
+        tunnel.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+        drop(tunnel);
+
+        crate::proxy::credentials::clear(&tmp).unwrap();
+        let rejected = match connect_tcp_for_host("127.0.0.1", 443, &cfg).await {
+            Ok(_) => panic!("connection without credentials must be rejected"),
+            Err(err) => err,
+        };
+        assert!(rejected.contains("407"), "unexpected error: {rejected}");
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn reqwest_proxy_client_uses_dpapi_credentials_with_special_characters() {
+        let _guard = CREDENTIAL_E2E_LOCK.lock().await;
+        crate::install_crypto_provider();
+        let tmp = std::env::temp_dir().join(format!("adgod-proxy-reqwest-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let password = "p@ss:w/ord#?%";
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let headers = read_http_headers(&mut tcp).await;
+            assert!(
+                headers.starts_with("GET http://example.invalid/check HTTP/1.1\r\n"),
+                "unexpected proxy request: {headers}"
+            );
+            let auth_line = headers
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("proxy-authorization:"))
+                .expect("reqwest proxy must send Proxy-Authorization");
+            let token = auth_line.split_whitespace().nth(2).unwrap();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(token)
+                .unwrap();
+            assert_eq!(decoded, format!("alice:{password}").as_bytes());
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .await
+                .unwrap();
+        });
+
+        let label = format!("http://{addr}");
+        let mut cfg = AppSettings::default();
+        cfg.outbound_proxy.manual_proxy = label.clone();
+        crate::proxy::credentials::save(&tmp, &label, "alice", password).unwrap();
+        let target = resolve_active_target(&cfg).unwrap();
+        let proxy = reqwest::Proxy::all(target.to_reqwest_url()).unwrap();
+        let client = reqwest::Client::builder().proxy(proxy).build().unwrap();
+        let body = client
+            .get("http://example.invalid/check")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "OK");
+        crate::proxy::credentials::clear(&tmp).unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn socks5_uses_dpapi_stored_credentials_end_to_end() {
+        let _guard = CREDENTIAL_E2E_LOCK.lock().await;
+        let tmp = std::env::temp_dir().join(format!("adgod-proxy-socks-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let good_password = "s3cr@t:p@ss";
+        let server = tokio::spawn(async move {
+            // Wrong stored password -> auth rejected.
+            let (mut tcp_bad, _) = listener.accept().await.unwrap();
+            assert!(!socks5_auth_exchange(&mut tcp_bad, "alice", good_password).await);
+
+            // Correct stored password -> auth accepted, request tunnelled.
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            assert!(socks5_auth_exchange(&mut tcp, "alice", good_password).await);
+            let mut req = [0u8; 5];
+            tcp.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let mut host = vec![0u8; req[4] as usize];
+            tcp.read_exact(&mut host).await.unwrap();
+            assert_eq!(host, b"127.0.0.1");
+            assert_eq!(tcp.read_u16().await.unwrap(), 443);
+            tcp.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let mut payload = [0u8; 4];
+            tcp.read_exact(&mut payload).await.unwrap();
+            tcp.write_all(&payload).await.unwrap();
+        });
+
+        let label = format!("socks5://{addr}");
+        let mut cfg = AppSettings::default();
+        cfg.outbound_proxy.manual_proxy = label.clone();
+        cfg.outbound_proxy.bypass_lan = false;
+        cfg.outbound_proxy.fallback_to_direct = false;
+
+        crate::proxy::credentials::save(&tmp, &label, "alice", "wrong-pass").unwrap();
+        let rejected = match connect_tcp_for_host("127.0.0.1", 443, &cfg).await {
+            Ok(_) => panic!("wrong SOCKS5 password must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            rejected.contains("用户名或密码错误") || rejected.contains("认证失败"),
+            "unexpected error: {rejected}"
+        );
+
+        crate::proxy::credentials::save(&tmp, &label, "alice", good_password).unwrap();
+        let (mut tunnel, proxied) = connect_tcp_for_host("127.0.0.1", 443, &cfg)
+            .await
+            .unwrap();
+        assert!(proxied);
+        tunnel.write_all(b"pong").await.unwrap();
+        tunnel.flush().await.unwrap();
+        let mut echo = [0u8; 4];
+        tunnel.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"pong");
+        drop(tunnel);
+
+        crate::proxy::credentials::clear(&tmp).unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

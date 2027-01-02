@@ -13,7 +13,7 @@ use crate::engine::filter_updater::{
 use crate::engine::userscripts::parse_userscript;
 use crate::proxy::ca::CertStatus;
 use crate::proxy::outbound::{
-    active_internal_proxy_url, detect_running_local_proxy, test_upstream_uri, OutboundTarget,
+    active_internal_proxy_url, detect_running_local_proxy, test_outbound_target, OutboundTarget,
 };
 use crate::state::AppState;
 use crate::system::{win_cert, win_dns, win_proxy, win_window};
@@ -521,6 +521,7 @@ fn merge_filter_updates_and_reload(
     let mut stage = stage;
     let mut fresh_cfg = st.snapshot_settings();
     let mut reload = false;
+    let mut diffs = Vec::new();
     for updated in updates {
         if adding {
             fresh_cfg.ad_blocker.subscriptions.push(updated.clone());
@@ -531,9 +532,37 @@ fn merge_filter_updates_and_reload(
             .iter_mut()
             .find(|s| s.id == updated.id && s.url == updated.url && s.builtin == updated.builtin)
             .ok_or("下载期间订阅已移除或源地址已改变，请重新更新")?;
-        if updated.last_error.is_none() && !sub.builtin && !sub.url.starts_with("builtin://") {
+        let is_external = !sub.builtin && !sub.url.starts_with("builtin://");
+        let updated_at = updated
+            .last_updated
+            .clone()
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+        if updated.last_error.is_none() && is_external {
+            let filter_path = st
+                .data_dir
+                .join("filters")
+                .join(format!("{}.txt", sub.id));
+            let old_text = fs::read_to_string(&filter_path).unwrap_or_default();
             stage.install(&st.data_dir, &sub.id)?;
+            let new_text = fs::read_to_string(&filter_path).unwrap_or_default();
+            diffs.push(crate::engine::filter_history::compute_filter_diff(
+                &*sub,
+                &old_text,
+                &new_text,
+                true,
+                None,
+                updated_at,
+            ));
             reload |= sub.enabled;
+        } else if let Some(err) = &updated.last_error {
+            diffs.push(crate::engine::filter_history::compute_filter_diff(
+                &*sub,
+                "",
+                "",
+                false,
+                Some(err.clone()),
+                updated_at,
+            ));
         }
         sub.rule_count = updated.rule_count;
         sub.last_updated = updated.last_updated;
@@ -553,6 +582,9 @@ fn merge_filter_updates_and_reload(
     if let Some(feed) = threat_update { st.browsing_security.publish_feed(feed.domains); }
     if let Some(engine) = prepared {
         st.adblock.publish_prepared(engine);
+    }
+    for diff in diffs {
+        crate::engine::filter_history::append_history(&st.data_dir, diff);
     }
     Ok(())
 }
@@ -1432,7 +1464,7 @@ pub async fn update_outbound_proxy(
         if !trimmed.is_empty() {
             let target = OutboundTarget::parse_uri(&trimmed)?;
             if target.username.is_some() || target.password.is_some() {
-                return Err("为避免将代理凭据明文保存到 settings.json，当前版本暂不支持带用户名/密码的手动代理。请使用本机无认证代理，或先在代理软件中配置认证。".into());
+                return Err("请从代理地址中移除用户名/密码：保存不含凭据的地址后，在“上游代理认证”中单独填写用户名和密码，凭据会使用 Windows DPAPI 加密保存，不会写入 settings.json。".into());
             }
             if target.is_self_loop(&cfg.network.proxy_host, cfg.network.proxy_port) {
                 return Err("不能将 AdGod 自身监听端口设为上游代理（会造成回环）".into());
@@ -1519,7 +1551,94 @@ pub async fn restart_as_admin(app: AppHandle, state: State<'_, AppState>) -> Res
 #[tauri::command]
 pub async fn test_upstream_proxy(state: State<'_, AppState>, uri: String) -> Result<u64, String> {
     let cfg = state.snapshot_settings();
-    test_upstream_uri(&uri, &cfg.network.proxy_host, cfg.network.proxy_port).await
+    let mut target = OutboundTarget::parse_uri(&uri)?;
+    if target.is_self_loop(&cfg.network.proxy_host, cfg.network.proxy_port) {
+        return Err("不能将 AdGod 自身监听端口设为上游代理（会造成回环）".into());
+    }
+    crate::proxy::credentials::apply_to_target(&mut target);
+    test_outbound_target(&target).await
+}
+
+#[tauri::command]
+pub async fn check_app_update(
+    state: State<'_, AppState>,
+    force: bool,
+) -> Result<crate::app_update::AppUpdateInfo, String> {
+    let cfg = state.snapshot_settings();
+    let data_dir = state.data_dir.clone();
+    crate::app_update::check_update(&data_dir, &cfg, force).await
+}
+
+#[tauri::command]
+pub async fn run_self_check(
+    state: State<'_, AppState>,
+) -> Result<crate::self_check::SelfCheckReport, String> {
+    let st = state.inner().clone();
+    run_blocking(move || Ok(crate::self_check::build_self_check(&st))).await
+}
+
+#[tauri::command]
+pub async fn get_coexistence_guide(
+    state: State<'_, AppState>,
+) -> Result<crate::self_check::CoexistenceGuide, String> {
+    let st = state.inner().clone();
+    Ok(crate::self_check::build_coexistence_guide(&st).await)
+}
+
+#[tauri::command]
+pub fn get_proxy_auth_status(state: State<'_, AppState>) -> crate::proxy::credentials::ProxyAuthStatus {
+    let cfg = state.snapshot_settings();
+    crate::proxy::credentials::status(&cfg.outbound_proxy.manual_proxy)
+}
+
+#[tauri::command]
+pub async fn save_proxy_credentials(
+    state: State<'_, AppState>,
+    username: String,
+    password: String,
+) -> Result<crate::proxy::credentials::ProxyAuthStatus, String> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let cfg = st.snapshot_settings();
+        let manual = cfg.outbound_proxy.manual_proxy.trim();
+        if manual.is_empty() {
+            return Err("请先在上方保存手动上游代理地址（例如 http://127.0.0.1:7890），再绑定认证凭据。".into());
+        }
+        let target = OutboundTarget::parse_uri(manual)?;
+        if target.username.is_some() || target.password.is_some() {
+            return Err("手动代理地址中不应包含用户名/密码，请改用“上游代理认证”保存凭据。".into());
+        }
+        if target.is_self_loop(&cfg.network.proxy_host, cfg.network.proxy_port) {
+            return Err("不能将 AdGod 自身监听端口设为上游代理（会造成回环）".into());
+        }
+        crate::proxy::credentials::save(&st.data_dir, &target.label, &username, &password)?;
+        st.save_light(cfg.clone(), true)?;
+        let _ = st.sync_wfp();
+        Ok(crate::proxy::credentials::status(&cfg.outbound_proxy.manual_proxy))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clear_proxy_credentials(
+    state: State<'_, AppState>,
+) -> Result<crate::proxy::credentials::ProxyAuthStatus, String> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        crate::proxy::credentials::clear(&st.data_dir)?;
+        let cfg = st.snapshot_settings();
+        st.save_light(cfg.clone(), true)?;
+        let _ = st.sync_wfp();
+        Ok(crate::proxy::credentials::status(&cfg.outbound_proxy.manual_proxy))
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn get_rule_explain(
+    state: State<'_, AppState>,
+) -> crate::engine::adblock_engine::RuleExplainReport {
+    state.adblock.rule_explain(&state.data_dir)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1623,6 +1742,11 @@ pub async fn import_config_backup(
 pub(crate) fn build_diagnostics_json(st: &AppState) -> serde_json::Value {
     let cfg = st.snapshot_settings();
     let dns_listening_port = st.dns.listening_port();
+    let proxy_auth = crate::proxy::credentials::status(&cfg.outbound_proxy.manual_proxy);
+    let proxy_auth_summary = serde_json::json!({
+        "configured": proxy_auth.configured,
+        "matchesCurrentProxy": proxy_auth.matches_current_proxy,
+    });
     serde_json::json!({
         "generatedAt": Utc::now().to_rfc3339(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -1630,6 +1754,7 @@ pub(crate) fn build_diagnostics_json(st: &AppState) -> serde_json::Value {
         "certStatus": st.ca.status(),
         "activeSystemProxy": win_proxy::get_active_proxy_server(),
         "chainedUpstream": crate::proxy::outbound::resolve_active_target(&cfg).map(|t| t.label),
+        "proxyAuth": proxy_auth_summary,
         "dnsListeningPort": dns_listening_port,
         "dnsBackupPresent": st.data_dir.join("dns_backup.json").exists(),
         "wfpStatus": st.wfp.status(),
@@ -1644,6 +1769,7 @@ pub(crate) fn build_diagnostics_json(st: &AppState) -> serde_json::Value {
         "pinnedHosts": st.proxy_ctx.pinned_bypass_hosts.iter().map(|h| h.key().clone()).collect::<Vec<_>>(),
         "recentLogs": st.log_bus.snapshot(200),
         "stats24h": st.stats_db.query_bundle("24h"),
+        "selfCheck": crate::self_check::build_self_check(st),
     })
 }
 

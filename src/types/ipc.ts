@@ -342,6 +342,105 @@ export interface DnsStatusSnapshot {
   isElevated: boolean;
 }
 
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseName: string | null;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  notes: string | null;
+  checkedAt: string;
+  fromCache: boolean;
+  error: string | null;
+}
+
+export interface SelfCheckItem {
+  id: string;
+  title: string;
+  status: "ok" | "warn" | "error" | "skipped";
+  detail: string;
+  suggestion: string | null;
+  action: string | null;
+}
+
+export interface SelfCheckReport {
+  generatedAt: string;
+  overall: "ok" | "warn" | "error";
+  okCount: number;
+  warnCount: number;
+  errorCount: number;
+  skippedCount: number;
+  items: SelfCheckItem[];
+}
+
+export interface ProxyAuthStatus {
+  configured: boolean;
+  proxyLabel: string | null;
+  username: string | null;
+  matchesCurrentProxy: boolean;
+  currentProxy: string | null;
+  storage: string;
+}
+
+export interface RuleSourceExplain {
+  name: string;
+  isPrivacy: boolean;
+  networkRules: number;
+  cosmeticRules: number;
+  invalidRules: number;
+  invalidSamples: string[];
+}
+
+export interface FilterUpdateDiff {
+  subscriptionId: string;
+  name: string;
+  updatedAt: string;
+  ok: boolean;
+  error: string | null;
+  beforeRules: number;
+  afterRules: number;
+  addedRules: number;
+  removedRules: number;
+  addedSamples: string[];
+  removedSamples: string[];
+}
+
+export interface RuleExplainReport {
+  stats: AdblockRuleStats;
+  sources: RuleSourceExplain[];
+  skippedRules: number;
+  history: FilterUpdateDiff[];
+}
+
+export interface CoexistenceBypassApp {
+  exeName: string;
+  exePath: string;
+  connectionCount: number;
+  usesFakeIpTun: boolean;
+  sampleRemotes: string[];
+}
+
+export interface CoexistenceStep {
+  id: string;
+  status: string;
+  title: string;
+  detail: string;
+  action: string | null;
+}
+
+export interface CoexistenceGuide {
+  generatedAt: string;
+  detectedLocalProxy: string | null;
+  activeChainLabel: string | null;
+  manualProxy: string;
+  autoChain: boolean;
+  systemProxyHijackedBy: string | null;
+  wfpActive: boolean;
+  bypassApps: CoexistenceBypassApp[];
+  steps: CoexistenceStep[];
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];

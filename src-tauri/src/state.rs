@@ -85,6 +85,7 @@ impl AppState {
             .map_err(|e| format!("Failed to open stats SQLite DB: {e}"))?;
         let dns = DnsService::new(&settings, &data_dir, log_bus.clone(), stats_db.clone());
         let ca = CertificateAuthority::load_or_create(&data_dir)?;
+        crate::proxy::credentials::init(&data_dir);
         let upstream_direct = ProxyContext::build_direct_client(dns.clone());
         let upstream_proxied = Arc::new(arc_swap::ArcSwap::from_pointee(
             ProxyContext::build_proxied_client(&settings),
