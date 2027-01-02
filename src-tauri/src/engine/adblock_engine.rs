@@ -16,6 +16,15 @@ const _: fn() = || {
     assert_send_sync::<Engine>();
 };
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdblockRuleStats {
+    pub total_lines: usize,
+    pub network_rules: usize,
+    pub cosmetic_rules: usize,
+    pub skipped_rules: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct AdblockDecision {
     pub blocked: bool,
@@ -23,6 +32,8 @@ pub struct AdblockDecision {
     pub rule: Option<String>,
     pub filter_list: Option<String>,
     pub exception: Option<String>,
+    pub redirect: Option<String>,
+    pub rewritten_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,11 +48,13 @@ struct SnapshotMeta {
     version: String,
     fingerprint: String,
     rule_count: usize,
+    #[serde(default)]
+    rule_stats: AdblockRuleStats,
     source_meta: HashMap<usize, (String, bool)>,
     domain_cosmetics: Vec<(Vec<String>, String, bool)>,
 }
 
-const SNAPSHOT_VERSION: &str = "v2";
+const SNAPSHOT_VERSION: &str = "v3";
 const SNAPSHOT_FILE_NAME: &str = ".engine_snapshot.bin";
 
 fn fnv1a_update(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
@@ -138,6 +151,7 @@ fn try_load_snapshot(data_dir: &Path, fingerprint: &str) -> Option<CompiledAdblo
     Some(CompiledAdblock {
         engine,
         rule_count: meta.rule_count,
+        rule_stats: meta.rule_stats,
         source_meta: meta.source_meta,
         domain_cosmetics: meta.domain_cosmetics,
     })
@@ -172,6 +186,7 @@ fn save_snapshot(data_dir: &Path, fingerprint: &str, compiled: &CompiledAdblock)
         version: SNAPSHOT_VERSION.to_string(),
         fingerprint: fingerprint.to_string(),
         rule_count: compiled.rule_count,
+        rule_stats: compiled.rule_stats.clone(),
         source_meta: compiled.source_meta.clone(),
         domain_cosmetics: compiled.domain_cosmetics.clone(),
     };
@@ -207,6 +222,7 @@ fn save_snapshot(data_dir: &Path, fingerprint: &str, compiled: &CompiledAdblock)
 struct CompiledAdblock {
     engine: Engine,
     rule_count: usize,
+    rule_stats: AdblockRuleStats,
     source_meta: HashMap<usize, (String, bool)>, // source_index -> (filter_list_name, is_privacy)
     domain_cosmetics: Vec<(Vec<String>, String, bool)>, // (domains, selector, is_exception)
 }
@@ -276,6 +292,10 @@ impl AdblockManager {
         self.inner.load().rule_count
     }
 
+    pub fn rule_stats(&self) -> AdblockRuleStats {
+        self.inner.load().rule_stats.clone()
+    }
+
     pub(crate) fn publish_prepared(&self, prepared: Self) {
         self.inner.store(prepared.inner.load_full());
         self.allowlist.store(prepared.allowlist.load_full());
@@ -332,9 +352,28 @@ impl AdblockManager {
 
         let mut engine = Engine::new_with_filter_set(filter_set);
         engine.use_resources(crate::engine::scriptlets::builtin_scriptlet_resources());
+        let debug_info = engine.get_debug_info();
+        let network_rules: usize = debug_info
+            .source_info
+            .iter()
+            .map(|s| s.network_filter_count as usize)
+            .sum();
+        let cosmetic_rules: usize = debug_info
+            .source_info
+            .iter()
+            .map(|s| s.cosmetic_filter_count as usize)
+            .sum();
+        let accepted = network_rules.saturating_add(cosmetic_rules);
+        let rule_stats = AdblockRuleStats {
+            total_lines: total_rules,
+            network_rules,
+            cosmetic_rules,
+            skipped_rules: total_rules.saturating_sub(accepted),
+        };
         let compiled = CompiledAdblock {
             engine,
             rule_count: total_rules,
+            rule_stats,
             source_meta,
             domain_cosmetics,
         };
@@ -403,6 +442,8 @@ impl AdblockManager {
                     rule: None,
                     filter_list: Some("白名单".to_string()),
                     exception: Some("Allowlisted domain".to_string()),
+                    redirect: None,
+                    rewritten_url: None,
                 };
             }
         }
@@ -415,10 +456,37 @@ impl AdblockManager {
                 rule: None,
                 filter_list: None,
                 exception: None,
+                redirect: None,
+                rewritten_url: None,
             };
         };
 
         let result = state.engine.check_network_request(&req);
+        if result.should_block() {
+            let (rule_raw, filter_list, list_is_privacy) = if let Some(flt) = result.filter {
+                let raw = flt.raw_line.clone().unwrap_or_else(|| flt.to_string());
+                let (list_name, is_priv) = flt
+                    .source_location
+                    .as_ref()
+                    .and_then(|loc| state.source_meta.get(&(loc.source_index as usize)))
+                    .cloned()
+                    .unwrap_or_else(|| ("AdGod 规则引擎".to_string(), false));
+                (raw, list_name, is_priv)
+            } else {
+                ("$important".to_string(), "AdGod 规则引擎".to_string(), false)
+            };
+            let is_tracker = list_is_privacy || looks_like_tracker(url, Some(&rule_raw));
+            return AdblockDecision {
+                blocked: true,
+                is_tracker,
+                rule: Some(rule_raw),
+                filter_list: Some(filter_list),
+                exception: None,
+                redirect: result.redirect,
+                rewritten_url: None,
+            };
+        }
+
         if let Some(exc) = result.exception {
             let exc_raw = exc.raw_line.clone().unwrap_or_else(|| exc.to_string());
             let source = exc
@@ -432,24 +500,8 @@ impl AdblockManager {
                 rule: Some(exc_raw.clone()),
                 filter_list: source,
                 exception: Some(exc_raw),
-            };
-        }
-
-        if let Some(flt) = result.filter {
-            let rule_raw = flt.raw_line.clone().unwrap_or_else(|| flt.to_string());
-            let (filter_list, list_is_privacy) = flt
-                .source_location
-                .as_ref()
-                .and_then(|loc| state.source_meta.get(&(loc.source_index as usize)))
-                .cloned()
-                .unwrap_or_else(|| ("AdGod 规则引擎".to_string(), false));
-            let is_tracker = list_is_privacy || looks_like_tracker(url, Some(&rule_raw));
-            return AdblockDecision {
-                blocked: true,
-                is_tracker,
-                rule: Some(rule_raw),
-                filter_list: Some(filter_list),
-                exception: None,
+                redirect: None,
+                rewritten_url: result.rewritten_url,
             };
         }
 
@@ -459,7 +511,34 @@ impl AdblockManager {
             rule: None,
             filter_list: None,
             exception: None,
+            redirect: None,
+            rewritten_url: result.rewritten_url,
         }
+    }
+
+    pub fn get_csp_directives(
+        &self,
+        url: &str,
+        source_url: &str,
+        request_type: &str,
+        method: &str,
+        source_host: &str,
+        req_host: &str,
+    ) -> Option<String> {
+        if !matches!(request_type, "document" | "subdocument") {
+            return None;
+        }
+        if self.is_domain_allowlisted(source_host, req_host) {
+            return None;
+        }
+        let state = self.inner.load();
+        let effective_source = if source_url.is_empty() { url } else { source_url };
+        let req = AdblockRequest::new(url, effective_source, request_type, method).ok()?;
+        state
+            .engine
+            .get_csp_directives(&req)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn get_cosmetic_css(&self, url: &str) -> Vec<String> {
@@ -1087,5 +1166,152 @@ mod tests {
         );
         assert!(cos.dom_shield_selectors.iter().any(|s| s.contains("ec-tuiguang")));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn supports_important_redirect_removeparam_csp_and_rule_stats() {
+        let mut settings = AppSettings::default();
+        settings.ad_blocker.subscriptions.clear();
+        settings.ad_blocker.user_rules = vec![
+            crate::config::models::UserRuleEntry {
+                id: "1".into(),
+                rule: "||override.example^$important".into(),
+                enabled: true,
+                comment: None,
+            },
+            crate::config::models::UserRuleEntry {
+                id: "2".into(),
+                rule: "@@||override.example^".into(),
+                enabled: true,
+                comment: None,
+            },
+            crate::config::models::UserRuleEntry {
+                id: "3".into(),
+                rule: "||stub.example/ad.js$script,redirect=noopjs".into(),
+                enabled: true,
+                comment: None,
+            },
+            crate::config::models::UserRuleEntry {
+                id: "4".into(),
+                rule: "||px.example/t.gif$image,redirect=1x1.gif".into(),
+                enabled: true,
+                comment: None,
+            },
+            crate::config::models::UserRuleEntry {
+                id: "5".into(),
+                rule: "||clean.example^$removeparam=utm_source".into(),
+                enabled: true,
+                comment: None,
+            },
+            crate::config::models::UserRuleEntry {
+                id: "6".into(),
+                rule: "||strict.example^$csp=script-src 'none'".into(),
+                enabled: true,
+                comment: None,
+            },
+            crate::config::models::UserRuleEntry {
+                id: "7".into(),
+                rule: "strict.example##.ad-box".into(),
+                enabled: true,
+                comment: None,
+            },
+            crate::config::models::UserRuleEntry {
+                id: "8".into(),
+                rule: "||bad.example^$nonexistentmodifier=123".into(),
+                enabled: true,
+                comment: None,
+            },
+        ];
+
+        let manager = AdblockManager::new_fast(&settings);
+
+        // $important overrides @@ exception
+        let d_imp = manager.check_request(
+            "https://override.example/a.js",
+            "https://site.example/",
+            "script",
+            "GET",
+            "site.example",
+            "override.example",
+        );
+        assert!(d_imp.blocked, "$important must override exception");
+
+        // $redirect=noopjs and $redirect=1x1.gif return data: URIs
+        let d_js = manager.check_request(
+            "https://stub.example/ad.js",
+            "https://site.example/",
+            "script",
+            "GET",
+            "site.example",
+            "stub.example",
+        );
+        assert!(d_js.blocked);
+        assert!(d_js
+            .redirect
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:application/javascript;base64,")));
+
+        let d_gif = manager.check_request(
+            "https://px.example/t.gif",
+            "https://site.example/",
+            "image",
+            "GET",
+            "site.example",
+            "px.example",
+        );
+        assert!(d_gif.blocked);
+        assert!(d_gif
+            .redirect
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/gif;base64,")));
+
+        // $removeparam strips targeted query param while preserving others
+        let d_rp = manager.check_request(
+            "https://clean.example/page?utm_source=x&keep=1",
+            "https://clean.example/",
+            "document",
+            "GET",
+            "clean.example",
+            "clean.example",
+        );
+        assert!(!d_rp.blocked);
+        assert_eq!(
+            d_rp.rewritten_url.as_deref(),
+            Some("https://clean.example/page?keep=1")
+        );
+
+        // $csp returns directive on document and honors allowlist
+        assert_eq!(
+            manager
+                .get_csp_directives(
+                    "https://strict.example/",
+                    "https://strict.example/",
+                    "document",
+                    "GET",
+                    "strict.example",
+                    "strict.example",
+                )
+                .as_deref(),
+            Some("script-src 'none'")
+        );
+        settings.ad_blocker.allowlist = vec!["strict.example".into()];
+        manager.update_allowlist(&settings);
+        assert!(manager
+            .get_csp_directives(
+                "https://strict.example/",
+                "https://strict.example/",
+                "document",
+                "GET",
+                "strict.example",
+                "strict.example",
+            )
+            .is_none());
+
+        // Rule compilation stats reflect network, cosmetic, and skipped lines
+        let stats = manager.rule_stats();
+        assert_eq!(stats.total_lines, 8);
+        assert_eq!(stats.network_rules, 6);
+        assert_eq!(stats.cosmetic_rules, 1);
+        assert_eq!(stats.skipped_rules, 1);
     }
 }

@@ -19,6 +19,7 @@ interface HomePageProps {
   protectionTransition: "enabling" | "disabling" | null;
   onToggleProtection: (next: boolean) => void;
   onInstallCa: () => void;
+  onReclaimProxy: () => Promise<void>;
   onNavigate: (page: PageId) => void;
 }
 
@@ -28,6 +29,7 @@ export function HomePage({
   protectionTransition,
   onToggleProtection,
   onInstallCa,
+  onReclaimProxy,
   onNavigate,
 }: HomePageProps) {
   const { settings, certStatus, stats24h, chainedUpstream } = snapshot;
@@ -156,6 +158,22 @@ export function HomePage({
             {formatNumber(totalBlocked)} {dict.home.kpiAds} · {formatBytes(ov.bytesSaved)}
           </span>
         </button>
+
+        {snapshot.proxyHijackedBy && (
+          <button
+            type="button"
+            className="dock-pill warn"
+            title={snapshot.proxyHijackedBy}
+            onClick={() => void onReclaimProxy()}
+          >
+            <AlertTriangle size={13} />
+            <span>
+              {snapshot.proxyHijackedBy === "disabled"
+                ? dict.home.proxyDisabledReclaim
+                : dict.home.proxyHijackedReclaim.replace("{proxy}", snapshot.proxyHijackedBy)}
+            </span>
+          </button>
+        )}
 
         {snapshot.wfpStatus?.lastError && (
           <button

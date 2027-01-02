@@ -893,6 +893,7 @@ mod tests {
             last_seen_ms: 0,
             requests_count: 0,
             blocked_count: 0,
+            filtering_mode: None,
         });
         cfg.apps.push(crate::config::models::ManagedApp {
             exe_name: "browser.exe".into(),
@@ -904,6 +905,7 @@ mod tests {
             last_seen_ms: 0,
             requests_count: 0,
             blocked_count: 0,
+            filtering_mode: None,
         });
 
         let state = WfpDesiredState::from_settings(&cfg, None);

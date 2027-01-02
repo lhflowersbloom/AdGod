@@ -646,4 +646,55 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rewrites_multiple_csp_headers_strict_dynamic_and_trusted_types() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+        headers.append(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "script-src 'unsafe-inline' 'nonce-orig'; require-trusted-types-for 'script'",
+            ),
+        );
+        headers.append(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "script-src 'unsafe-inline' 'strict-dynamic' 'sha256-abc'",
+            ),
+        );
+
+        let html = "<!doctype html><html><head></head><body>ok</body></html>".to_string();
+        let (out, injected) = inject_into_decoded_html_with_options(
+            &mut headers,
+            html,
+            &[],
+            "",
+            &[("Test", "window.__x = 1;")],
+            false,
+        );
+        assert!(injected);
+        let text = String::from_utf8(out).unwrap();
+        let nonce_start = text.find("nonce=\"").expect("nonce missing") + 7;
+        let nonce_end = text[nonce_start..].find('"').unwrap() + nonce_start;
+        let nonce_tok = format!("'nonce-{}'", &text[nonce_start..nonce_end]);
+
+        let csps: Vec<&str> = headers
+            .get_all(CONTENT_SECURITY_POLICY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(csps.len(), 2, "must preserve both CSP headers");
+        assert!(csps[0].contains(&nonce_tok), "first CSP must receive nonce: {}", csps[0]);
+        assert!(
+            csps[0].contains("require-trusted-types-for 'script'"),
+            "trusted types directive must remain intact: {}",
+            csps[0]
+        );
+        assert!(
+            csps[1].contains(&nonce_tok),
+            "strict-dynamic/sha256 CSP must receive nonce: {}",
+            csps[1]
+        );
+    }
 }

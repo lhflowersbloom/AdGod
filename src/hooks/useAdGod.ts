@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import type {
   AppSettings,
   BrowsingSecuritySettings,
+  BypassingAppInfo,
   CertStatus,
   ConfigImportResult,
   DashboardSnapshot,
@@ -666,6 +667,25 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     [pushToast]
   );
 
+  const reclaimSystemProxy = useCallback(async () => {
+    try {
+      const snap = await invoke<DashboardSnapshot>("reclaim_system_proxy");
+      setDashboard(snap);
+      pushToast("已重新接管系统代理并串联上游", "ok");
+    } catch (e) {
+      pushToast(String(e), "err");
+    }
+  }, [pushToast]);
+
+  const scanBypassingApps = useCallback(async (): Promise<BypassingAppInfo[]> => {
+    try {
+      return await invoke<BypassingAppInfo[]>("scan_bypassing_apps");
+    } catch (e) {
+      pushToast(String(e), "err");
+      return [];
+    }
+  }, [pushToast]);
+
   return {
     dashboard,
     loading,
@@ -725,6 +745,8 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     importConfigBackup,
     exportDiagnostics,
     restartAsAdmin,
+    reclaimSystemProxy,
+    scanBypassingApps,
     pendingAssistantActions,
     resolveAssistantAction,
   };

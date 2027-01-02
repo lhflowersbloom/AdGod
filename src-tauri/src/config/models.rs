@@ -495,6 +495,8 @@ pub struct ManagedApp {
     pub last_seen_ms: i64,
     pub requests_count: u64,
     pub blocked_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filtering_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

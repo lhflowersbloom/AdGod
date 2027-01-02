@@ -17,6 +17,10 @@ jobs:
       - run: npm run build:desktop
       - run: python scripts/runner-space.py chrome node scripts/verify-mitm-dom.mjs --browser=chrome
       - run: python scripts/runner-space.py edge node scripts/verify-mitm-dom.mjs --browser=edge
+      - name: Firefox offline MITM & Web Assistant check
+        run: |
+          $env:FIREFOX_BIN = "$env:ProgramFiles\Mozilla Firefox\firefox.exe"
+          python scripts/runner-space.py firefox node scripts/verify-mitm-dom.mjs --browser=firefox
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

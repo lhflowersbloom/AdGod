@@ -46,6 +46,7 @@ interface SettingsPageProps {
   onExportDiagnostics: (path: string) => Promise<void>;
   onEmergencyResetProxy: () => Promise<void>;
   onRestartAsAdmin: () => Promise<void>;
+  onReclaimProxy: () => Promise<void>;
 }
 
 type SettingsTab = "general" | "network" | "support";
@@ -71,6 +72,7 @@ export function SettingsPage({
   onExportDiagnostics,
   onEmergencyResetProxy,
   onRestartAsAdmin,
+  onReclaimProxy,
 }: SettingsPageProps) {
   const [tab, setTab] = useState<SettingsTab>("general");
   const { settings, certStatus, chainedUpstream } = snapshot;
@@ -462,6 +464,36 @@ export function SettingsPage({
             </div>
 
             <div className="stack-sm">
+              {snapshot.proxyHijackedBy && (
+                <div
+                  className="inline-row"
+                  style={{
+                    gap: 10,
+                    padding: "10px 12px",
+                    borderRadius: "var(--radius-md)",
+                    background: "var(--warning-soft)",
+                    border: "1px solid var(--warning)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <AlertTriangle size={16} style={{ color: "var(--warning)", flexShrink: 0 }} />
+                  <div style={{ flex: 1, minWidth: 180, fontSize: 12.5, lineHeight: 1.45 }}>
+                    {snapshot.proxyHijackedBy === "disabled"
+                      ? dict.settings.proxyDisabledAlert
+                      : dict.settings.proxyHijackedAlert.replace(
+                          "{proxy}",
+                          snapshot.proxyHijackedBy
+                        )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void onReclaimProxy()}
+                  >
+                    {dict.settings.reclaimProxyBtn}
+                  </button>
+                </div>
+              )}
               <div className="inline-row" style={{ padding: "4px 0" }}>
                 <div style={{ flex: 1 }}>
                   <div className="row-title" style={{ fontSize: 13 }}>

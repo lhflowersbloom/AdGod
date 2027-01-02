@@ -3,6 +3,7 @@ import { RefreshCw, Plus, Wand2, Trash2, X, ChevronLeft } from "lucide-react";
 import type { Dict } from "../i18n/zh-CN";
 import type {
   AdBlockerSettings,
+  AdblockRuleStats,
   FilterCategory,
   UserRuleEntry,
 } from "../types/ipc";
@@ -13,6 +14,7 @@ import { useDialogLightDismiss } from "../utils/dialog";
 interface AdBlockerPageProps {
   dict: Dict;
   adBlocker: AdBlockerSettings;
+  adRuleStats?: AdblockRuleStats;
   onSetEnabled: (enabled: boolean) => void;
   onToggleSub: (id: string, enabled: boolean) => void;
   onAddSub: (name: string, url: string, category: FilterCategory) => Promise<void>;
@@ -30,6 +32,7 @@ type AdTab = "subscriptions" | "userRules" | "allowlist";
 export function AdBlockerPage({
   dict,
   adBlocker,
+  adRuleStats,
   onSetEnabled,
   onToggleSub,
   onAddSub,
@@ -164,6 +167,21 @@ export function AdBlockerPage({
               <Plus size={14} />
               {dict.adBlocker.addSubscription}
             </button>
+            {adRuleStats && (
+              <span
+                className="mono"
+                style={{
+                  marginLeft: "auto",
+                  fontSize: 11.5,
+                  color: "var(--text-muted)",
+                }}
+              >
+                {dict.adBlocker.ruleStatsSummary
+                  .replace("{net}", adRuleStats.networkRules.toLocaleString())
+                  .replace("{cos}", adRuleStats.cosmeticRules.toLocaleString())
+                  .replace("{skip}", adRuleStats.skippedRules.toLocaleString())}
+              </span>
+            )}
           </div>
 
           <div className="stack-sm">

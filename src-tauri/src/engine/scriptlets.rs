@@ -1,5 +1,19 @@
-use adblock::resources::{PermissionMask, Resource, ResourceType};
+use adblock::resources::{MimeType, PermissionMask, Resource, ResourceType};
 use base64::{engine::Engine as _, prelude::BASE64_STANDARD};
+
+const TRANSPARENT_1X1_GIF: &[u8] = &[
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
+];
+
+const TRANSPARENT_1X1_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+    0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+    0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+    0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
 
 fn template(name: &str, aliases: &[&str], js: &str) -> Resource {
     Resource {
@@ -12,15 +26,80 @@ fn template(name: &str, aliases: &[&str], js: &str) -> Resource {
     }
 }
 
-/// Safe, self-contained scriptlet resources registered into `adblock::Engine`.
-/// All resources use `ResourceType::Template` so they can never be used as network redirects,
-/// and avoid `eval` / `new Function`.
+fn mime_resource(name: &str, aliases: &[&str], mime: MimeType, bytes: &[u8]) -> Resource {
+    Resource {
+        name: name.to_string(),
+        aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+        kind: ResourceType::Mime(mime),
+        content: BASE64_STANDARD.encode(bytes),
+        dependencies: vec![],
+        permission: PermissionMask::default(),
+    }
+}
+
+/// Safe, self-contained scriptlet and `$redirect` surrogate resources registered into
+/// `adblock::Engine`. Scriptlet templates avoid `eval` / `new Function`, and redirect
+/// surrogates only return minimal harmless stubs.
 pub fn builtin_scriptlet_resources() -> Vec<Resource> {
     vec![
-        template(
+        // `Mime(ApplicationJavascript)` supports both `+js(noopjs)` and `$redirect=noopjs`.
+        mime_resource(
             "noopjs",
-            &["noop", "noop.js", "ubo-noop.js"],
-            r#"(function(){})();"#,
+            &["noop", "noop.js", "ubo-noop.js", "blank-js"],
+            MimeType::ApplicationJavascript,
+            b"(function(){})();",
+        ),
+        mime_resource(
+            "noopcss",
+            &["noop.css", "blank-css"],
+            MimeType::TextCss,
+            b"",
+        ),
+        mime_resource(
+            "nooptext",
+            &["noop.txt", "empty", "blank-text"],
+            MimeType::TextPlain,
+            b"",
+        ),
+        mime_resource(
+            "noophtml",
+            &["noopframe", "noop.html", "blank-html"],
+            MimeType::TextHtml,
+            b"<!DOCTYPE html><html><head></head><body></body></html>",
+        ),
+        mime_resource(
+            "noopjson",
+            &["noop.json"],
+            MimeType::ApplicationJson,
+            b"{}",
+        ),
+        mime_resource(
+            "1x1.gif",
+            &["1x1-transparent.gif"],
+            MimeType::ImageGif,
+            TRANSPARENT_1X1_GIF,
+        ),
+        mime_resource(
+            "2x2.png",
+            &["3x2.png", "32x32.png", "1x1.png"],
+            MimeType::ImagePng,
+            TRANSPARENT_1X1_PNG,
+        ),
+        mime_resource(
+            "googlesyndication_adsbygoogle.js",
+            &["googlesyndication.com/adsbygoogle.js", "adsbygoogle.js"],
+            MimeType::ApplicationJavascript,
+            b"(function(){window.adsbygoogle=window.adsbygoogle||{loaded:true,push:function(){}};})();",
+        ),
+        mime_resource(
+            "google-analytics_analytics.js",
+            &[
+                "google-analytics.com/analytics.js",
+                "googletagmanager_gtm.js",
+                "google-analytics_ga.js",
+            ],
+            MimeType::ApplicationJavascript,
+            b"(function(){var n=function(){};window.ga=window.ga||n;window.dataLayer=window.dataLayer||[];})();",
         ),
         template(
             "set-constant",

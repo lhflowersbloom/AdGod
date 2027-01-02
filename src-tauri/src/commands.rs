@@ -34,10 +34,12 @@ pub struct DashboardSnapshot {
     pub chained_upstream: Option<String>,
     pub engine_loading: bool,
     pub total_ad_rules: usize,
+    pub ad_rule_stats: crate::engine::adblock_engine::AdblockRuleStats,
     pub total_dns_rules: usize,
     pub dns_cache: DnsCacheStats,
     pub dns_listening_port: Option<u16>,
     pub dns_backup_present: bool,
+    pub proxy_hijacked_by: Option<String>,
     pub stats_24h: StatisticsBundle,
     pub is_elevated: bool,
     pub data_dir: String,
@@ -63,6 +65,28 @@ where
         .map_err(|e| format!("后台任务执行失败: {e}"))?
 }
 
+pub(crate) fn detect_proxy_hijack(
+    cfg: &AppSettings,
+    active_system_proxy: Option<&str>,
+) -> Option<String> {
+    if !cfg.protection_enabled || !cfg.network.manage_system_proxy {
+        return None;
+    }
+    let expected = format!("{}:{}", cfg.network.proxy_host, cfg.network.proxy_port);
+    let Some(raw) = active_system_proxy.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some("disabled".to_string());
+    };
+    let normalized = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("HTTP://"))
+        .unwrap_or(raw);
+    if normalized.eq_ignore_ascii_case(&expected) {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
 fn build_dashboard_snapshot(state: &AppState) -> DashboardSnapshot {
     let settings = state.snapshot_settings();
     let pinned_hosts: Vec<String> = state
@@ -73,16 +97,20 @@ fn build_dashboard_snapshot(state: &AppState) -> DashboardSnapshot {
         .collect();
     let chained_upstream =
         crate::proxy::outbound::resolve_active_target(&settings).map(|t| t.label);
+    let active_system_proxy = win_proxy::get_active_proxy_server();
+    let proxy_hijacked_by = detect_proxy_hijack(&settings, active_system_proxy.as_deref());
     DashboardSnapshot {
         cert_status: state.ca.status(),
-        active_system_proxy: win_proxy::get_active_proxy_server(),
+        active_system_proxy,
         chained_upstream,
         engine_loading: state.is_engine_loading(),
         total_ad_rules: state.adblock.total_rules(),
+        ad_rule_stats: state.adblock.rule_stats(),
         total_dns_rules: state.dns.rule_count(),
         dns_cache: state.dns.cache_stats(),
         dns_listening_port: state.dns.listening_port(),
         dns_backup_present: state.data_dir.join("dns_backup.json").exists(),
+        proxy_hijacked_by,
         stats_24h: state.stats_db.query_bundle("24h"),
         is_elevated: win_dns::is_elevated(),
         data_dir: state.data_dir.to_string_lossy().to_string(),
@@ -100,8 +128,8 @@ async fn build_dashboard_snapshot_async(state: &AppState) -> Result<DashboardSna
 fn collect_managed_apps(state: &AppState) -> Vec<ManagedApp> {
     let cfg = state.snapshot_settings();
     let mut map: std::collections::HashMap<String, ManagedApp> = std::collections::HashMap::new();
-    for app in cfg.apps {
-        map.insert(app.exe_name.to_ascii_lowercase(), app);
+    for app in &cfg.apps {
+        map.insert(app.exe_name.to_ascii_lowercase(), app.clone());
     }
     for entry in state.proxy_ctx.discovered_apps.iter() {
         let k = entry.key().clone();
@@ -117,7 +145,26 @@ fn collect_managed_apps(state: &AppState) -> Vec<ManagedApp> {
             })
             .or_insert_with(|| d.clone());
     }
-    let mut out: Vec<ManagedApp> = map.into_values().collect();
+    let mut out: Vec<ManagedApp> = map
+        .into_values()
+        .map(|mut app| {
+            let proc_info = crate::proxy::process_lookup::ProcessInfo {
+                exe_name: app.exe_name.clone(),
+                exe_path: app.exe_path.clone(),
+            };
+            let (eff_traffic, eff_https) = state.proxy_ctx.app_filtering_flags(&proc_info);
+            app.filtering_mode = Some(if app.block_outbound && cfg.protection_enabled {
+                "wfp_blocked".to_string()
+            } else if !eff_traffic {
+                "paused".to_string()
+            } else if eff_https && cfg.network.https_filtering {
+                "https_mitm".to_string()
+            } else {
+                "https_passthrough".to_string()
+            });
+            app
+        })
+        .collect();
     out.sort_by_key(|app| std::cmp::Reverse(app.requests_count));
     out
 }
@@ -1212,6 +1259,7 @@ pub async fn update_app_filtering(
                 last_seen_ms: Utc::now().timestamp_millis(),
                 requests_count: 0,
                 blocked_count: 0,
+                filtering_mode: None,
             });
         }
         st.save_and_sync(cfg)?;
@@ -1586,7 +1634,9 @@ pub(crate) fn build_diagnostics_json(st: &AppState) -> serde_json::Value {
         "dnsBackupPresent": st.data_dir.join("dns_backup.json").exists(),
         "wfpStatus": st.wfp.status(),
         "wfpDesired": crate::system::win_wfp::WfpDesiredState::from_settings(&cfg, dns_listening_port),
+        "proxyHijackedBy": detect_proxy_hijack(&cfg, win_proxy::get_active_proxy_server().as_deref()),
         "totalAdRules": st.adblock.total_rules(),
+        "adRuleStats": st.adblock.rule_stats(),
         "totalDnsRules": st.dns.rule_count(),
         "dnsCache": st.dns.cache_stats(),
         "logBus": st.log_bus.metrics(),
@@ -1595,6 +1645,57 @@ pub(crate) fn build_diagnostics_json(st: &AppState) -> serde_json::Value {
         "recentLogs": st.log_bus.snapshot(200),
         "stats24h": st.stats_db.query_bundle("24h"),
     })
+}
+
+#[tauri::command]
+pub async fn reclaim_system_proxy(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<DashboardSnapshot, String> {
+    let st = state.inner().clone();
+    let cfg = st.snapshot_settings();
+    if cfg.outbound_proxy.auto_chain && cfg.outbound_proxy.manual_proxy.trim().is_empty() {
+        let detected = detect_running_local_proxy(
+            &st.data_dir,
+            &cfg.network.proxy_host,
+            cfg.network.proxy_port,
+        )
+        .await;
+        st.update_detected_proxy_runtime(detected);
+    }
+    let cfg_now = st.snapshot_settings();
+    st.proxy
+        .ensure_started(cfg_now.network.proxy_host.clone(), cfg_now.network.proxy_port)
+        .await?;
+    let data_dir = st.data_dir.clone();
+    let host = cfg_now.network.proxy_host.clone();
+    let port = cfg_now.network.proxy_port;
+    tokio::task::spawn_blocking(move || win_proxy::enable_system_proxy(&data_dir, &host, port))
+        .await
+        .map_err(|e| format!("接管系统代理任务失败: {e}"))??;
+    let st_wfp = st.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = st_wfp.sync_wfp() {
+            tracing::warn!("WFP sync skipped after reclaim_system_proxy: {err}");
+        }
+    })
+    .await;
+    let _ = app.emit("settings-synced", true);
+    build_dashboard_snapshot_async(&st).await
+}
+
+#[tauri::command]
+pub async fn scan_bypassing_apps(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::proxy::process_lookup::BypassingAppInfo>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let cfg = st.snapshot_settings();
+        let mut exempted = st.wfp.status().exempted_proxy_paths;
+        exempted.extend(crate::system::win_wfp::resolve_upstream_proxy_exe_paths(&cfg));
+        Ok(crate::proxy::process_lookup::scan_bypassing_tcp_apps(&exempted))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1873,7 +1974,31 @@ mod tests {
         let wfp_desired = diag.get("wfpDesired").expect("wfpDesired missing from diagnostics");
         assert!(wfp_desired.get("blockQuic").and_then(|v| v.as_bool()).is_some());
         assert!(diag.get("dnsBackupPresent").and_then(|v| v.as_bool()).is_some());
+        assert!(diag.get("adRuleStats").is_some());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_proxy_hijack_handles_normal_overwritten_disabled_and_paused() {
+        let mut cfg = AppSettings {
+            protection_enabled: true,
+            ..Default::default()
+        };
+        cfg.network.manage_system_proxy = true;
+        cfg.network.proxy_host = "127.0.0.1".into();
+        cfg.network.proxy_port = 18080;
+
+        assert_eq!(detect_proxy_hijack(&cfg, Some("127.0.0.1:18080")), None);
+        assert_eq!(detect_proxy_hijack(&cfg, Some("http://127.0.0.1:18080")), None);
+        assert_eq!(
+            detect_proxy_hijack(&cfg, Some("127.0.0.1:7890")).as_deref(),
+            Some("127.0.0.1:7890")
+        );
+        assert_eq!(detect_proxy_hijack(&cfg, None).as_deref(), Some("disabled"));
+        assert_eq!(detect_proxy_hijack(&cfg, Some("   ")).as_deref(), Some("disabled"));
+
+        cfg.protection_enabled = false;
+        assert_eq!(detect_proxy_hijack(&cfg, Some("127.0.0.1:7890")), None);
     }
 }

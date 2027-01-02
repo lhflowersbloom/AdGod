@@ -446,6 +446,7 @@ mod tests {
             last_seen_ms: 999,
             requests_count: 100,
             blocked_count: 20,
+            filtering_mode: None,
         });
         source.extensions.push(UserScriptItem {
             id: "ext-1".into(),
@@ -494,6 +495,7 @@ mod tests {
             last_seen_ms: 555,
             requests_count: 12,
             blocked_count: 3,
+            filtering_mode: None,
         });
 
         // Merge as non-elevated user: WFP flag stays false, live bindings preserved.
@@ -583,6 +585,7 @@ mod tests {
             last_seen_ms: 0,
             requests_count: 0,
             blocked_count: 0,
+            filtering_mode: None,
         });
         let json = serde_json::to_string(&bad).unwrap();
         assert!(parse_and_validate_backup(&json, "127.0.0.1", 18080).is_err());

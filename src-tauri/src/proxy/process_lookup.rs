@@ -76,6 +76,30 @@ pub fn lookup_tcp_listener_processes(port: u16) -> Vec<ProcessInfo> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BypassingAppInfo {
+    pub exe_name: String,
+    pub exe_path: String,
+    pub active_connections: usize,
+    pub sample_remotes: Vec<String>,
+    pub uses_fake_ip_tun: bool,
+}
+
+/// Scan active outbound TCP connections (IPv4 + IPv6) bypassing loopback (AdGod's proxy),
+/// excluding AdGod itself and any provided exempted upstream proxy executable paths.
+pub fn scan_bypassing_tcp_apps(exempted_exe_paths: &[String]) -> Vec<BypassingAppInfo> {
+    #[cfg(windows)]
+    {
+        native::scan_bypassing_tcp(exempted_exe_paths)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exempted_exe_paths;
+        Vec::new()
+    }
+}
+
 /// Best-effort termination of existing IPv4 TCP connections owned by any of the
 /// provided executable paths. Requires Administrator privileges on Windows.
 /// Returns the number of TCP rows deleted via `SetTcpEntry`.
@@ -427,6 +451,203 @@ mod native {
         closed
     }
 
+    fn is_fake_ip_v4(ip: std::net::Ipv4Addr) -> bool {
+        let octets = ip.octets();
+        octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+    }
+
+    fn collect_bypassing_v4_rows(
+        words: &[u32],
+        self_pid: u32,
+        exempted: &HashSet<String>,
+        pid_info_cache: &mut HashMap<u32, Option<ProcessInfo>>,
+        mut resolve_info: impl FnMut(u32) -> Option<ProcessInfo>,
+        out: &mut HashMap<String, BypassingAppInfo>,
+    ) {
+        let Some(iter) = rows(words, size_of::<MIB_TCPROW_OWNER_PID>() / 4) else {
+            return;
+        };
+        for chunk in iter {
+            // SAFETY: one complete SDK row, composed solely of integer fields.
+            let r = unsafe {
+                chunk
+                    .as_ptr()
+                    .cast::<MIB_TCPROW_OWNER_PID>()
+                    .read_unaligned()
+            };
+            if r.dwOwningPid == 0
+                || r.dwOwningPid == self_pid
+                || (r.dwState != MIB_TCP_STATE_ESTAB.0 as u32
+                    && r.dwState != MIB_TCP_STATE_SYN_SENT.0 as u32)
+            {
+                continue;
+            }
+            let remote_ip = std::net::Ipv4Addr::from(r.dwRemoteAddr.to_ne_bytes());
+            if remote_ip.is_loopback() || remote_ip.is_unspecified() {
+                continue;
+            }
+            let info_opt = pid_info_cache
+                .entry(r.dwOwningPid)
+                .or_insert_with(|| resolve_info(r.dwOwningPid));
+            let Some(info) = info_opt.as_ref() else {
+                continue;
+            };
+            let path_lower = info.exe_path.trim().to_ascii_lowercase();
+            if !path_lower.is_empty() && exempted.contains(&path_lower) {
+                continue;
+            }
+            let key = if !path_lower.is_empty() {
+                path_lower
+            } else {
+                info.exe_name.to_ascii_lowercase()
+            };
+            let remote_port = u16::from_be(r.dwRemotePort as u16);
+            let sample = format!("{remote_ip}:{remote_port}");
+            let fake_ip = is_fake_ip_v4(remote_ip);
+            let entry = out.entry(key).or_insert_with(|| BypassingAppInfo {
+                exe_name: info.exe_name.clone(),
+                exe_path: info.exe_path.clone(),
+                active_connections: 0,
+                sample_remotes: Vec::new(),
+                uses_fake_ip_tun: false,
+            });
+            entry.active_connections += 1;
+            if fake_ip {
+                entry.uses_fake_ip_tun = true;
+            }
+            if entry.sample_remotes.len() < 3 && !entry.sample_remotes.contains(&sample) {
+                entry.sample_remotes.push(sample);
+            }
+        }
+    }
+
+    fn collect_bypassing_v6_rows(
+        words: &[u32],
+        self_pid: u32,
+        exempted: &HashSet<String>,
+        pid_info_cache: &mut HashMap<u32, Option<ProcessInfo>>,
+        mut resolve_info: impl FnMut(u32) -> Option<ProcessInfo>,
+        out: &mut HashMap<String, BypassingAppInfo>,
+    ) {
+        let Some(iter) = rows(words, size_of::<MIB_TCP6ROW_OWNER_PID>() / 4) else {
+            return;
+        };
+        for chunk in iter {
+            // SAFETY: one complete SDK row, composed solely of integer fields.
+            let r = unsafe {
+                chunk
+                    .as_ptr()
+                    .cast::<MIB_TCP6ROW_OWNER_PID>()
+                    .read_unaligned()
+            };
+            if r.dwOwningPid == 0
+                || r.dwOwningPid == self_pid
+                || (r.dwState != MIB_TCP_STATE_ESTAB.0 as u32
+                    && r.dwState != MIB_TCP_STATE_SYN_SENT.0 as u32)
+            {
+                continue;
+            }
+            let remote_ip = std::net::Ipv6Addr::from(r.ucRemoteAddr).to_canonical();
+            if remote_ip.is_loopback() || remote_ip.is_unspecified() {
+                continue;
+            }
+            let info_opt = pid_info_cache
+                .entry(r.dwOwningPid)
+                .or_insert_with(|| resolve_info(r.dwOwningPid));
+            let Some(info) = info_opt.as_ref() else {
+                continue;
+            };
+            let path_lower = info.exe_path.trim().to_ascii_lowercase();
+            if !path_lower.is_empty() && exempted.contains(&path_lower) {
+                continue;
+            }
+            let key = if !path_lower.is_empty() {
+                path_lower
+            } else {
+                info.exe_name.to_ascii_lowercase()
+            };
+            let remote_port = u16::from_be(r.dwRemotePort as u16);
+            let sample = match remote_ip {
+                std::net::IpAddr::V4(v4) => format!("{v4}:{remote_port}"),
+                std::net::IpAddr::V6(v6) => format!("[{v6}]:{remote_port}"),
+            };
+            let fake_ip = matches!(remote_ip, std::net::IpAddr::V4(v4) if is_fake_ip_v4(v4));
+            let entry = out.entry(key).or_insert_with(|| BypassingAppInfo {
+                exe_name: info.exe_name.clone(),
+                exe_path: info.exe_path.clone(),
+                active_connections: 0,
+                sample_remotes: Vec::new(),
+                uses_fake_ip_tun: false,
+            });
+            entry.active_connections += 1;
+            if fake_ip {
+                entry.uses_fake_ip_tun = true;
+            }
+            if entry.sample_remotes.len() < 3 && !entry.sample_remotes.contains(&sample) {
+                entry.sample_remotes.push(sample);
+            }
+        }
+    }
+
+    pub(super) fn scan_bypassing_tcp(exempted_exe_paths: &[String]) -> Vec<BypassingAppInfo> {
+        let exempted: HashSet<String> = exempted_exe_paths
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let self_pid = std::process::id();
+        let mut cache: HashMap<u32, Option<ProcessInfo>> = HashMap::new();
+        let mut grouped: HashMap<String, BypassingAppInfo> = HashMap::new();
+
+        if let Some(words) = fetch(|buf, bytes| unsafe {
+            GetExtendedTcpTable(
+                Some(buf.as_mut_ptr().cast()),
+                bytes,
+                false,
+                AF_INET.0.into(),
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            )
+        }) {
+            collect_bypassing_v4_rows(
+                &words,
+                self_pid,
+                &exempted,
+                &mut cache,
+                query_process_info,
+                &mut grouped,
+            );
+        }
+        if let Some(words) = fetch(|buf, bytes| unsafe {
+            GetExtendedTcpTable(
+                Some(buf.as_mut_ptr().cast()),
+                bytes,
+                false,
+                AF_INET6.0.into(),
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            )
+        }) {
+            collect_bypassing_v6_rows(
+                &words,
+                self_pid,
+                &exempted,
+                &mut cache,
+                query_process_info,
+                &mut grouped,
+            );
+        }
+
+        let mut list: Vec<BypassingAppInfo> = grouped.into_values().collect();
+        list.sort_by(|a, b| {
+            b.active_connections
+                .cmp(&a.active_connections)
+                .then_with(|| a.exe_name.to_ascii_lowercase().cmp(&b.exe_name.to_ascii_lowercase()))
+        });
+        list.truncate(30);
+        list
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -602,6 +823,70 @@ mod native {
                 unsafe { collected[0].Anonymous.dwState },
                 MIB_TCP_STATE_DELETE_TCB.0 as u32
             );
+        }
+
+        #[test]
+        fn collect_bypassing_v4_rows_excludes_loopback_self_and_exempted_and_flags_fake_ip() {
+            let mut words = [0u32; 1 + 6 * 5];
+            words[0] = 5;
+            // Row 0: LISTEN pid=200 (skip)
+            words[1] = MIB_TCP_STATE_LISTEN.0 as u32;
+            words[2] = u32::from_ne_bytes([0, 0, 0, 0]);
+            words[3] = 80u16.to_be().into();
+            words[6] = 200;
+            // Row 1: self_pid=100 (skip)
+            words[7] = MIB_TCP_STATE_ESTAB.0 as u32;
+            words[10] = u32::from_ne_bytes([1, 1, 1, 1]);
+            words[11] = 443u16.to_be().into();
+            words[12] = 100;
+            // Row 2: loopback proxy 127.0.0.1:18080 pid=200 (skip)
+            words[13] = MIB_TCP_STATE_ESTAB.0 as u32;
+            words[16] = u32::from_ne_bytes([127, 0, 0, 1]);
+            words[17] = 18080u16.to_be().into();
+            words[18] = 200;
+            // Row 3: exempted mihomo.exe pid=300 -> 8.8.8.8:443 (skip)
+            words[19] = MIB_TCP_STATE_ESTAB.0 as u32;
+            words[22] = u32::from_ne_bytes([8, 8, 8, 8]);
+            words[23] = 443u16.to_be().into();
+            words[24] = 300;
+            // Row 4: bilibili.exe pid=400 -> 198.18.1.108:443 (include + Fake-IP)
+            words[25] = MIB_TCP_STATE_ESTAB.0 as u32;
+            words[28] = u32::from_ne_bytes([198, 18, 1, 108]);
+            words[29] = 443u16.to_be().into();
+            words[30] = 400;
+
+            let mut exempted = HashSet::new();
+            exempted.insert(r"c:\clash\mihomo.exe".to_string());
+            let mut cache = HashMap::new();
+            let mut grouped = HashMap::new();
+            collect_bypassing_v4_rows(
+                &words,
+                100,
+                &exempted,
+                &mut cache,
+                |pid| match pid {
+                    200 => Some(ProcessInfo {
+                        exe_name: "chrome.exe".into(),
+                        exe_path: r"C:\Chrome\chrome.exe".into(),
+                    }),
+                    300 => Some(ProcessInfo {
+                        exe_name: "mihomo.exe".into(),
+                        exe_path: r"C:\Clash\mihomo.exe".into(),
+                    }),
+                    400 => Some(ProcessInfo {
+                        exe_name: "bilibili.exe".into(),
+                        exe_path: r"C:\Bilibili\bilibili.exe".into(),
+                    }),
+                    _ => None,
+                },
+                &mut grouped,
+            );
+            assert_eq!(grouped.len(), 1);
+            let info = grouped.get(r"c:\bilibili\bilibili.exe").unwrap();
+            assert_eq!(info.exe_name, "bilibili.exe");
+            assert_eq!(info.active_connections, 1);
+            assert!(info.uses_fake_ip_tun);
+            assert_eq!(info.sample_remotes, vec!["198.18.1.108:443"]);
         }
     }
 }

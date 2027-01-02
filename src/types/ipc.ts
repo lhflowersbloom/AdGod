@@ -137,6 +137,7 @@ export interface ManagedApp {
   lastSeenMs: number;
   requestsCount: number;
   blockedCount: number;
+  filteringMode?: "wfp_blocked" | "paused" | "https_mitm" | "https_passthrough";
 }
 
 export interface UserScriptItem {
@@ -252,6 +253,21 @@ export interface WfpStatus {
   lastError: string | null;
 }
 
+export interface AdblockRuleStats {
+  totalLines: number;
+  networkRules: number;
+  cosmeticRules: number;
+  skippedRules: number;
+}
+
+export interface BypassingAppInfo {
+  exeName: string;
+  exePath: string;
+  activeConnections: number;
+  sampleRemotes: string[];
+  usesFakeIpTun: boolean;
+}
+
 export interface PendingAssistantAction {
   id: string;
   domain: string;
@@ -279,6 +295,8 @@ export interface DashboardSnapshot {
   dnsListeningPort: number | null;
   dnsBackupPresent: boolean;
   wfpStatus: WfpStatus;
+  proxyHijackedBy?: string | null;
+  adRuleStats?: AdblockRuleStats;
   settings: AppSettings;
   certStatus: CertStatus;
   activeSystemProxy: string | null;

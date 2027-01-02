@@ -394,6 +394,7 @@ impl ProxyContext {
                 last_seen_ms: now,
                 requests_count: 1,
                 blocked_count: if blocked { 1 } else { 0 },
+                filtering_mode: None,
             },
         );
     }
@@ -534,6 +535,30 @@ fn build_blocked_response(request_type: &str, rule: &str) -> Response<BoxBody> {
         .unwrap();
     let _ = resp.headers_mut();
     resp
+}
+
+fn build_redirect_response(data_url: &str, rule: &str) -> Option<Response<BoxBody>> {
+    use base64::{engine::Engine as _, prelude::BASE64_STANDARD};
+    let rest = data_url.strip_prefix("data:")?;
+    let (mime_raw, b64) = rest.split_once(";base64,")?;
+    let mime = mime_raw.trim();
+    if mime.is_empty() || mime.contains(['\r', '\n']) {
+        return None;
+    }
+    let decoded = BASE64_STANDARD.decode(b64.trim()).ok()?;
+    let content_type = HeaderValue::from_str(mime).ok()?;
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, content_type)
+        .header("x-adgod-blocked", "1")
+        .header("x-adgod-redirect", "1")
+        .header("cache-control", "no-store");
+    if let Ok(rule_hdr) = HeaderValue::from_str(rule) {
+        builder = builder.header("x-adgod-rule", rule_hdr);
+    }
+    builder
+        .body(full_body(Bytes::from(decoded)))
+        .ok()
 }
 
 fn estimate_saved_bytes(request_type: &str) -> u64 {
@@ -738,6 +763,8 @@ pub async fn handle_http_request(
     }
 
     // 2. Adblock & Stealth tracker check
+    let mut stealth_actions = Vec::new();
+    let allowlisted = ctx.adblock.is_domain_allowlisted(&source_host, &req_host);
     if active && (cfg_snapshot.ad_blocker.enabled || cfg_snapshot.stealth.block_trackers) {
         let decision = ctx.adblock.check_request(
             &full_url,
@@ -757,6 +784,15 @@ pub async fn handle_http_request(
                 let saved = estimate_saved_bytes(request_type);
                 let rule_str = decision.rule.clone().unwrap_or_else(|| "matched".into());
                 let dur = start.elapsed().as_millis() as u64;
+                let (resp, actions) = if let Some(ref data_url) = decision.redirect {
+                    if let Some(redir_resp) = build_redirect_response(data_url, &rule_str) {
+                        (redir_resp, vec!["Adblock $redirect".to_string()])
+                    } else {
+                        (build_blocked_response(request_type, &rule_str), vec![])
+                    }
+                } else {
+                    (build_blocked_response(request_type, &rule_str), vec![])
+                };
                 ctx.record_app_seen(&proc_info, true);
                 ctx.log_bus.push(FilterLogEvent::new(
                     &proto_label,
@@ -765,13 +801,13 @@ pub async fn handle_http_request(
                     &req_host,
                     request_type,
                     LogStatus::Blocked,
-                    Some(403),
+                    Some(resp.status().as_u16()),
                     &proc_info.exe_name,
                     &company,
                     &category,
                     decision.rule,
                     decision.filter_list,
-                    vec![],
+                    actions,
                     saved,
                     dur,
                 ));
@@ -788,22 +824,28 @@ pub async fn handle_http_request(
                     &req_host,
                     saved,
                 );
-                return build_blocked_response(request_type, &rule_str);
+                return resp;
+            }
+        } else if cfg_snapshot.ad_blocker.enabled {
+            if let Some(rewritten) = decision.rewritten_url {
+                if rewritten != full_url {
+                    full_url = rewritten;
+                    stealth_actions.push("Adblock $removeparam".to_string());
+                }
             }
         }
     }
 
     // 3. Apply Stealth Mode mutations to outgoing request
-    let mut stealth_actions = Vec::new();
-    let allowlisted = ctx.adblock.is_domain_allowlisted(&source_host, &req_host);
     if active && !allowlisted {
-        stealth_actions = apply_request_stealth(
+        let mut req_stealth = apply_request_stealth(
             &mut full_url,
             &mut headers,
             &req_host,
             &source_host,
             &cfg_snapshot.stealth,
         );
+        stealth_actions.append(&mut req_stealth);
     }
 
     // Preserve Hyper's length hint and backpressure. A consumed stream cannot be retried.
@@ -972,6 +1014,38 @@ pub async fn handle_http_request(
         .map(|v| v.to_ascii_lowercase().contains("text/html"))
         .unwrap_or(false);
     strip_hop_by_hop(&mut resp_headers);
+
+    // 5a. Network-level `$csp` rules from adblock-rust (applied before HTML injection
+    //     so `rewrite_csp_headers` attaches AdGod's nonce / connect-src 'self' to them too).
+    if active
+        && !allowlisted
+        && cfg_snapshot.ad_blocker.enabled
+        && matches!(request_type, "document" | "subdocument")
+    {
+        if let Some(csp_directives) = ctx.adblock.get_csp_directives(
+            &full_url,
+            &source_url,
+            request_type,
+            method.as_str(),
+            &source_host,
+            &req_host,
+        ) {
+            let mut applied_csp = false;
+            for segment in csp_directives.split(',') {
+                let policy = segment.trim();
+                if policy.is_empty() {
+                    continue;
+                }
+                if let Ok(val) = HeaderValue::from_str(policy) {
+                    resp_headers.append(hyper::header::CONTENT_SECURITY_POLICY, val);
+                    applied_csp = true;
+                }
+            }
+            if applied_csp {
+                stealth_actions.push("Adblock $csp".to_string());
+            }
+        }
+    }
 
     // 5. Response stealth mode (3rd-party cookies)
     if active && !allowlisted {
@@ -1202,6 +1276,44 @@ mod tests {
         let second = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(second, "second");
         assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn build_redirect_response_decodes_valid_data_uris_and_rejects_malformed() {
+        use base64::{engine::Engine as _, prelude::BASE64_STANDARD};
+        use http_body_util::BodyExt;
+
+        let js_payload = b"(function(){})();";
+        let js_uri = format!(
+            "data:application/javascript;base64,{}",
+            BASE64_STANDARD.encode(js_payload)
+        );
+        let resp = build_redirect_response(&js_uri, "||stub.example/ad.js$redirect=noopjs")
+            .expect("valid JS data URI should decode");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/javascript")
+        );
+        assert_eq!(
+            resp.headers().get("x-adgod-redirect").and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], js_payload);
+
+        let gif_bytes = [0x47u8, 0x49, 0x46, 0x38, 0x39, 0x61];
+        let gif_uri = format!("data:image/gif;base64,{}", BASE64_STANDARD.encode(gif_bytes));
+        let gif_resp = build_redirect_response(&gif_uri, "||px.example/t.gif$redirect=1x1.gif")
+            .expect("valid GIF data URI should decode");
+        assert_eq!(
+            gif_resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("image/gif")
+        );
+
+        assert!(build_redirect_response("https://evil.example/a.js", "rule").is_none());
+        assert!(build_redirect_response("data:text/plain;base64,!!!not-b64!!!", "rule").is_none());
+        assert!(build_redirect_response("data:text/plain\r\nX-Inject:1;base64,YQ==", "rule").is_none());
     }
 
     #[test]

@@ -155,8 +155,9 @@ impl CertificateAuthority {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_identifier_method = KeyIdMethod::Sha256;
+        let ca_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, "AdGod Personal Root CA");
+        dn.push(DnType::CommonName, format!("AdGod Personal Root CA ({ca_id})"));
         dn.push(DnType::OrganizationName, "AdGod Security");
         dn.push(DnType::CountryName, "US");
         params.distinguished_name = dn;
@@ -679,5 +680,35 @@ mod tests {
             assert!(Arc::ptr_eq(&configs[0], cfg));
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generated_cas_have_distinct_subject_dns() {
+        crate::install_crypto_provider();
+        let tmp1 = std::env::temp_dir().join(format!("adgod_ca_dn1_{}", Uuid::new_v4()));
+        let tmp2 = std::env::temp_dir().join(format!("adgod_ca_dn2_{}", Uuid::new_v4()));
+        let ca1 = CertificateAuthority::load_or_create(&tmp1).unwrap();
+        let ca2 = CertificateAuthority::load_or_create(&tmp2).unwrap();
+        let p1 = CertificateParams::from_ca_cert_pem(&ca1.cert_pem()).unwrap();
+        let p2 = CertificateParams::from_ca_cert_pem(&ca2.cert_pem()).unwrap();
+        let cn1 = p1
+            .distinguished_name
+            .get(&DnType::CommonName)
+            .cloned();
+        let cn2 = p2
+            .distinguished_name
+            .get(&DnType::CommonName)
+            .cloned();
+        assert_ne!(cn1, cn2, "newly generated CAs must have distinct Subject CNs");
+        assert!(cn1
+            .as_ref()
+            .and_then(|v| match v {
+                rcgen::DnValue::Utf8String(s) => Some(s.as_str()),
+                rcgen::DnValue::PrintableString(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .is_some_and(|s| s.starts_with("AdGod Personal Root CA (")));
+        let _ = fs::remove_dir_all(&tmp1);
+        let _ = fs::remove_dir_all(&tmp2);
     }
 }

@@ -278,6 +278,7 @@ pub fn run() {
             let watch_state = state_for_setup.clone();
             let app_watch = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let mut last_sys_proxy = system::win_proxy::get_active_proxy_server();
                 loop {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     #[cfg(windows)]
@@ -286,6 +287,11 @@ pub fn run() {
                         watch_state.dns.clear_cache();
                         watch_state.proxy_ctx.rebuild_upstream_proxy(&watch_state.snapshot_settings());
                         let _ = app_watch.emit("settings-synced", true);
+                    }
+                    let cur_sys_proxy = system::win_proxy::get_active_proxy_server();
+                    let sys_proxy_changed = cur_sys_proxy != last_sys_proxy;
+                    if sys_proxy_changed {
+                        last_sys_proxy = cur_sys_proxy;
                     }
                     let cfg = watch_state.snapshot_settings();
                     let prev_exempted = watch_state.wfp.status().exempted_proxy_paths;
@@ -313,9 +319,11 @@ pub fn run() {
                         })
                         .await
                         .unwrap_or(false);
-                        if proxy_changed || wfp_changed {
+                        if proxy_changed || wfp_changed || sys_proxy_changed {
                             let _ = app_watch.emit("settings-synced", true);
                         }
+                    } else if sys_proxy_changed {
+                        let _ = app_watch.emit("settings-synced", true);
                     }
                 }
             });
@@ -467,6 +475,8 @@ pub fn run() {
             commands::test_upstream_proxy,
             commands::export_config_backup,
             commands::import_config_backup,
+            commands::reclaim_system_proxy,
+            commands::scan_bypassing_apps,
             commands::get_pending_assistant_actions,
             commands::resolve_assistant_action,
             commands::export_diagnostics,

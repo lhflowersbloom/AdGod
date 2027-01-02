@@ -12,10 +12,11 @@ import {
   WifiOff,
   ChevronLeft,
   ChevronRight,
+  Radar,
 } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { Dict } from "../i18n/zh-CN";
-import type { ManagedApp } from "../types/ipc";
+import type { BypassingAppInfo, ManagedApp } from "../types/ipc";
 import { FluentToggle } from "../components/FluentToggle";
 
 interface AppManagementPageProps {
@@ -33,6 +34,7 @@ interface AppManagementPageProps {
   ) => void;
   onRemoveApp: (exeName: string) => void;
   onRestartAsAdmin: () => Promise<void>;
+  onScanBypassingApps: () => Promise<BypassingAppInfo[]>;
 }
 
 export function AppManagementPage({
@@ -44,10 +46,42 @@ export function AppManagementPage({
   onUpdateApp,
   onRemoveApp,
   onRestartAsAdmin,
+  onScanBypassingApps,
 }: AppManagementPageProps) {
   const [query, setQuery] = useState("");
   const [selectedExe, setSelectedExe] = useState<string | null>(null);
   const [restartingAdmin, setRestartingAdmin] = useState(false);
+  const [scanningBypass, setScanningBypass] = useState(false);
+  const [bypassResults, setBypassResults] = useState<BypassingAppInfo[] | null>(null);
+
+  const modeLabel = (app: ManagedApp) => {
+    switch (app.filteringMode) {
+      case "wfp_blocked":
+        return { text: dict.apps.modeWfpBlocked, color: "var(--danger)" };
+      case "paused":
+        return { text: dict.apps.modePaused, color: "var(--warning)" };
+      case "https_mitm":
+        return { text: dict.apps.modeHttpsMitm, color: "var(--accent)" };
+      case "https_passthrough":
+        return { text: dict.apps.modeHttpsPassthrough, color: "var(--text-secondary)" };
+      default:
+        return app.blockOutbound
+          ? { text: dict.apps.outboundBlocked, color: "var(--danger)" }
+          : app.filterTraffic
+          ? { text: dict.apps.routed, color: "var(--text-secondary)" }
+          : { text: dict.apps.bypassed, color: "var(--warning)" };
+    }
+  };
+
+  const handleScanBypass = async () => {
+    setScanningBypass(true);
+    try {
+      const list = await onScanBypassingApps();
+      setBypassResults(list);
+    } finally {
+      setScanningBypass(false);
+    }
+  };
 
   useEffect(() => {
     onRefresh();
@@ -111,6 +145,17 @@ export function AppManagementPage({
               <p className="page-subtitle mono selectable" style={{ fontSize: 12 }}>
                 {selectedApp.exePath || selectedApp.exeName}
               </p>
+              <span
+                style={{
+                  display: "inline-block",
+                  marginTop: 4,
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  color: modeLabel(selectedApp).color,
+                }}
+              >
+                {modeLabel(selectedApp).text}
+              </span>
             </div>
           </div>
           <button
@@ -294,6 +339,15 @@ export function AppManagementPage({
           <p className="page-subtitle">{dict.apps.subtitle}</p>
         </div>
         <div className="inline-row">
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={scanningBypass}
+            onClick={() => void handleScanBypass()}
+          >
+            <Radar size={14} className={scanningBypass ? "spin" : undefined} />
+            {scanningBypass ? dict.apps.scanningBypass : dict.apps.scanBypass}
+          </button>
           <button type="button" className="btn btn-sm" onClick={onRefresh}>
             <RefreshCw size={14} />
           </button>
@@ -303,6 +357,79 @@ export function AppManagementPage({
           </button>
         </div>
       </div>
+
+      {bypassResults !== null && (
+        <div className="card" style={{ marginBottom: 14 }}>
+          <div className="inline-row" style={{ marginBottom: 8 }}>
+            <div style={{ flex: 1 }}>
+              <div className="row-title" style={{ fontSize: 13.5 }}>
+                {dict.apps.bypassPanelTitle.replace("{n}", String(bypassResults.length))}
+              </div>
+              <div className="row-desc" style={{ fontSize: 12 }}>
+                {dict.apps.bypassPanelDesc}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setBypassResults(null)}
+            >
+              ×
+            </button>
+          </div>
+          {bypassResults.length === 0 ? (
+            <div className="row-desc" style={{ fontSize: 12.5 }}>
+              {dict.apps.bypassPanelEmpty}
+            </div>
+          ) : (
+            <div className="stack-sm">
+              {bypassResults.map((item) => (
+                <div
+                  key={`${item.exePath || item.exeName}`}
+                  className="inline-row"
+                  style={{
+                    gap: 10,
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-md)",
+                    background: "var(--bg-hover)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ flex: 1, minWidth: 200 }}>
+                    <div className="inline-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <span className="row-title" style={{ fontSize: 13 }}>
+                        {item.exeName}
+                      </span>
+                      {item.usesFakeIpTun && (
+                        <span className="badge badge-modified">TUN / Fake-IP</span>
+                      )}
+                      <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                        {dict.apps.bypassConns.replace("{n}", String(item.activeConnections))}
+                      </span>
+                    </div>
+                    <div
+                      className="mono row-desc"
+                      style={{ fontSize: 11, wordBreak: "break-all" }}
+                    >
+                      {item.sampleRemotes.join(", ")}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      onUpdateApp(item.exeName, item.exePath, true, false, false);
+                      setSelectedExe(item.exeName);
+                    }}
+                  >
+                    {dict.apps.addToManage}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div style={{ position: "relative", maxWidth: 380, marginBottom: 14 }}>
         <Search
@@ -377,21 +504,10 @@ export function AppManagementPage({
                   </div>
                   <div
                     className="ag-row-desc"
-                    style={{
-                      color: app.blockOutbound
-                        ? "var(--danger)"
-                        : app.filterTraffic
-                        ? "var(--text-secondary)"
-                        : "var(--warning)",
-                    }}
+                    style={{ color: modeLabel(app).color }}
                   >
-                    {app.blockOutbound
-                      ? dict.apps.outboundBlocked
-                      : app.filterTraffic
-                      ? dict.apps.routed
-                      : dict.apps.bypassed}{" "}
-                    · {app.requestsCount} {dict.apps.requests} · {app.blockedCount}{" "}
-                    {dict.apps.blocked}
+                    {modeLabel(app).text} · {app.requestsCount} {dict.apps.requests} ·{" "}
+                    {app.blockedCount} {dict.apps.blocked}
                   </div>
                 </div>
                 <div className="inline-row" style={{ gap: 8 }}>

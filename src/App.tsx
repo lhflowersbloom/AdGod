@@ -127,6 +127,7 @@ export function App() {
               protectionTransition={rg.protectionTransition}
               onToggleProtection={rg.toggleProtection}
               onInstallCa={rg.installRootCa}
+              onReclaimProxy={rg.reclaimSystemProxy}
               onNavigate={navigate}
             />
           )}
@@ -174,6 +175,7 @@ export function App() {
               onUpdateApp={rg.updateAppFiltering}
               onRemoveApp={rg.removeManagedApp}
               onRestartAsAdmin={rg.restartAsAdmin}
+              onScanBypassingApps={rg.scanBypassingApps}
             />
           )}
 
@@ -193,6 +195,7 @@ export function App() {
             <AdBlockerPage
               dict={dict}
               adBlocker={snap.settings.adBlocker}
+              adRuleStats={snap.adRuleStats}
               onSetEnabled={rg.setAdBlockerEnabled}
               onToggleSub={rg.toggleSubscription}
               onAddSub={rg.addSubscription}
@@ -281,6 +284,7 @@ export function App() {
               onExportDiagnostics={rg.exportDiagnostics}
               onEmergencyResetProxy={rg.emergencyResetProxy}
               onRestartAsAdmin={rg.restartAsAdmin}
+              onReclaimProxy={rg.reclaimSystemProxy}
             />
           )}
         </main>
