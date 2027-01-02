@@ -90,7 +90,7 @@ struct SnapshotMeta {
     domain_cosmetics: Vec<(Vec<String>, String, bool)>,
 }
 
-const SNAPSHOT_VERSION: &str = "v4";
+const SNAPSHOT_VERSION: &str = "v5";
 const SNAPSHOT_FILE_NAME: &str = ".engine_snapshot.bin";
 
 fn fnv1a_update(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
@@ -371,6 +371,7 @@ impl AdblockManager {
 
         let mut filter_set = FilterSet::new(!settings.ad_blocker.low_memory_mode);
         let mut source_meta: HashMap<usize, (String, bool)> = HashMap::new();
+        let mut source_totals: HashMap<usize, usize> = HashMap::new();
         let mut domain_cosmetics: Vec<(Vec<String>, String, bool)> = Vec::new();
         let mut total_rules = 0usize;
         let opts = ParseOptions::default();
@@ -379,10 +380,12 @@ impl AdblockManager {
             if sub.builtin || sub.url.starts_with("builtin://") {
                 collect_domain_cosmetics(&text, &mut domain_cosmetics);
             }
-            total_rules += Self::count_rules(&text);
+            let source_total = Self::count_rules(&text);
+            total_rules += source_total;
             let is_privacy = sub.category == FilterCategory::Privacy;
             let rec = filter_set.add_filter_list(text, opts);
             source_meta.insert(rec.source_index, (sub.name.clone(), is_privacy));
+            source_totals.insert(rec.source_index, source_total);
         });
 
         // User rules take highest priority semantics via Adblock Engine exception handling
@@ -397,9 +400,11 @@ impl AdblockManager {
             .join("\n");
         if !user_text.is_empty() {
             collect_domain_cosmetics(&user_text, &mut domain_cosmetics);
-            total_rules += Self::count_rules(&user_text);
+            let source_total = Self::count_rules(&user_text);
+            total_rules += source_total;
             let rec = filter_set.add_filter_list(user_text, opts);
             source_meta.insert(rec.source_index, ("用户规则".to_string(), false));
+            source_totals.insert(rec.source_index, source_total);
         }
 
         let mut engine = Engine::new_with_filter_set(filter_set);
@@ -431,19 +436,37 @@ impl AdblockManager {
                     .get(&idx)
                     .cloned()
                     .unwrap_or_else(|| (format!("规则源 #{}", idx + 1), false));
-                let invalid_lines = info.invalid_lines.len();
+                let network = info.network_filter_count as usize;
+                let cosmetic = info.cosmetic_filter_count as usize;
+                let source_total = source_totals
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or_else(|| network.saturating_add(cosmetic));
+                // adblock's parse_error/invalid_lines also include comments
+                // (`! ...`) and preprocessor headers (`[Adblock Plus ...]`),
+                // while our total-line accounting deliberately excludes them.
+                // Derive per-source skipped counts from counted rule lines so
+                // the per-source numbers always add up to the global total,
+                // and only surface real offending rules as samples.
+                let invalid_rules = source_total.saturating_sub(network.saturating_add(cosmetic));
                 let invalid_samples: Vec<String> = info
                     .invalid_lines
                     .iter()
+                    .filter(|line| {
+                        let trimmed = line.trim();
+                        !trimmed.is_empty()
+                            && !trimmed.starts_with('!')
+                            && !trimmed.starts_with('[')
+                    })
                     .take(INVALID_SAMPLE_LIMIT)
                     .map(|l| truncate_invalid_sample(l))
                     .collect();
                 RuleSourceExplain {
                     name,
                     is_privacy,
-                    network_rules: info.network_filter_count as usize,
-                    cosmetic_rules: info.cosmetic_filter_count as usize,
-                    invalid_rules: (info.parse_error as usize).max(invalid_lines),
+                    network_rules: network,
+                    cosmetic_rules: cosmetic,
+                    invalid_rules,
                     invalid_samples,
                 }
             })

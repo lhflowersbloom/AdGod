@@ -538,3 +538,40 @@
         assert_eq!(stats.cosmetic_rules, 1);
         assert_eq!(stats.skipped_rules, 1);
     }
+
+    #[test]
+    fn rule_explain_ignores_comment_headers_and_matches_global_skipped_count() {
+        let tmp = std::env::temp_dir().join(format!("rg_explain_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("filters")).unwrap();
+        fs::write(
+            tmp.join("filters").join("ext-explain.txt"),
+            "! Title: Example List\n! Checksum: abcdef\n[Adblock Plus 2.0]\n||valid.example^\nexample.test##.ad\n||broken.example^$unknownmodifier\n",
+        )
+        .unwrap();
+        let mut settings = AppSettings::default();
+        settings.ad_blocker.subscriptions.push(crate::config::models::FilterSubscription {
+            id: "ext-explain".into(),
+            name: "Explain Sub".into(),
+            description: String::new(),
+            category: FilterCategory::Ads,
+            url: "https://example.com/explain.txt".into(),
+            enabled: true,
+            builtin: false,
+            rule_count: 3,
+            last_updated: None,
+            last_error: None,
+        });
+        let manager = AdblockManager::new(&settings, &tmp);
+        let report = manager.rule_explain(&tmp);
+        assert_eq!(report.stats.skipped_rules, report.skipped_rules);
+        let source_sum: usize = report.sources.iter().map(|s| s.invalid_rules).sum();
+        assert_eq!(source_sum, report.skipped_rules);
+        for source in &report.sources {
+            for sample in &source.invalid_samples {
+                let trimmed = sample.trim();
+                assert!(!trimmed.starts_with('!'), "comment leaked into invalid samples: {sample}");
+                assert!(!trimmed.starts_with('['), "header leaked into invalid samples: {sample}");
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
