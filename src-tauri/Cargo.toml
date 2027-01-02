@@ -1,6 +1,6 @@
 [package]
 name = "adgod"
-version = "1.3.0"
+version = "1.4.0"
 description = "AdGod — AdGuard for Windows style system ad blocker powered by Rust & Tauri v2"
 authors = ["AdGod"]
 edition = "2021"

@@ -2,6 +2,27 @@
 
 按版本记录面向用户的变化、升级注意事项和已知限制。安装和网络恢复步骤见 [README](README.md)。
 
+## [1.4.0] — 2027-01-02
+
+### 安全与稳定性
+
+- 内置网页助手持久化配置变更（站点放行、添加元素隐藏/第三方域名规则）改为经可信桌面端弹窗确认，并增加流式 `64 KiB` 请求体硬限额与拒绝后按域名冷却。
+- 修复 HTML 注入解压路径（`gzip` / `deflate` / `br`）缺少流式输出上限的问题，避免高压缩率响应导致内存膨胀。
+- Windows WFP 动态会话升级为每会话独立子层无损切换（失败时保留上一份有效规则并在主页/设置页标示降级告警），应用一键断网时主动切断该程序已有 IPv4 TCP 连接。
+- 修复新生成本地根 CA 使用固定 Subject DN 导致 Firefox / Zen 在存在同名旧根证书时触发 `SEC_ERROR_BAD_SIGNATURE` 的问题（新 CA 带唯一短 ID，兼容旧 CA 加载）。
+
+### 引擎能力与可观测性
+
+- 完整接通 `adblock-rust` 的 `$important` 优先级、`$redirect` 安全替身资源（`noopjs`/`noopcss`/`1x1.gif`/`2x2.png`/常见广告分析脚本替身）、`$removeparam` URL 参数净化与网络层 `$csp` 规则。
+- 新增 Windows 系统代理被抢占/关闭实时检测与一键「重新接管并串联」入口（适配 Clash Party 等代理软件共存场景）。
+- 应用管理页展示每款应用的实际过滤模式（WFP 断网 / HTTPS 解密 / HTTPS 透传 / 已暂停），新增「检测绕过代理应用」扫描器（支持识别直连及 Clash TUN `Fake-IP` 进程）。
+- 广告拦截订阅页展示规则真实编译统计（网络规则 / 元素隐藏 / 跳过或不支持），并同步写入诊断包。
+
+### 测试与发布
+
+- 恢复 `browser.yml` 中 Firefox 离线 MITM / DOM / 网页助手自动化验收（基于 WebDriver BiDi，同步支持本机 `--browser=zen` 实测）。
+- `release.yml` 改为自动从 `CHANGELOG.md` 提取对应版本说明生成草稿发布页。
+
 ## [1.3.0] — 2027-01-02
 
 ### 新增
@@ -159,6 +180,7 @@
 - 提供本地代理、DNS 过滤、可选 HTTPS 解密、自定义规则、订阅、白名单、过滤日志和统计。
 - 桌面端首次启动时为当前用户注册 Native Messaging Host。
 
+[1.4.0]: https://github.com/lhflowersbloom/AdGod-Desktop/releases/tag/v1.4.0
 [1.3.0]: https://github.com/lhflowersbloom/AdGod-Desktop/releases/tag/v1.3.0
 [1.2.3]: https://github.com/lhflowersbloom/AdGod-Desktop/releases/tag/v1.2.3
 [1.2.2]: https://github.com/lhflowersbloom/AdGod-Desktop/releases/tag/v1.2.2
