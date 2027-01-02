@@ -594,19 +594,31 @@ export function SettingsPage({
                   fontSize: 11.5,
                   padding: "3px 8px",
                   borderRadius: 999,
-                  background: snapshot.wfpStatus?.active
+                  background: snapshot.wfpStatus?.lastError
+                    ? snapshot.wfpStatus.active
+                      ? "var(--warning-soft)"
+                      : "rgba(220, 53, 69, 0.14)"
+                    : snapshot.wfpStatus?.active
                     ? "var(--accent-soft)"
                     : !snapshot.isElevated
                     ? "var(--warning-soft)"
                     : "var(--bg-hover)",
-                  color: snapshot.wfpStatus?.active
+                  color: snapshot.wfpStatus?.lastError
+                    ? snapshot.wfpStatus.active
+                      ? "var(--warning)"
+                      : "var(--danger, var(--warning))"
+                    : snapshot.wfpStatus?.active
                     ? "var(--accent)"
                     : !snapshot.isElevated
                     ? "var(--warning)"
                     : "var(--text-muted)",
                 }}
               >
-                {snapshot.wfpStatus?.active
+                {snapshot.wfpStatus?.lastError
+                  ? snapshot.wfpStatus.active
+                    ? dict.settings.wfpDegraded
+                    : dict.settings.wfpError
+                  : snapshot.wfpStatus?.active
                   ? dict.settings.wfpActive.replace("{n}", String(snapshot.wfpStatus.ruleCount))
                   : !snapshot.isElevated
                   ? dict.settings.wfpNeedAdmin

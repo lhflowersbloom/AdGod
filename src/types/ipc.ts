@@ -252,6 +252,17 @@ export interface WfpStatus {
   lastError: string | null;
 }
 
+export interface PendingAssistantAction {
+  id: string;
+  domain: string;
+  kind: "toggle_allowlist" | "add_cosmetic_rule";
+  currentlyAllowlisted?: boolean | null;
+  selector?: string | null;
+  blockDomain?: string | null;
+  rulesPreview: string[];
+  createdAtMs: number;
+}
+
 export interface ConfigImportResult {
   snapshot: DashboardSnapshot;
   backupPath: string;

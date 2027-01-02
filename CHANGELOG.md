@@ -159,6 +159,7 @@
 - 提供本地代理、DNS 过滤、可选 HTTPS 解密、自定义规则、订阅、白名单、过滤日志和统计。
 - 桌面端首次启动时为当前用户注册 Native Messaging Host。
 
+[1.3.0]: https://github.com/lhflowersbloom/AdGod-Desktop/releases/tag/v1.3.0
 [1.2.3]: https://github.com/lhflowersbloom/AdGod-Desktop/releases/tag/v1.2.3
 [1.2.2]: https://github.com/lhflowersbloom/AdGod-Desktop/releases/tag/v1.2.2
 [1.2.1]: https://github.com/lhflowersbloom/AdGod-Desktop/releases/tag/v1.2.1

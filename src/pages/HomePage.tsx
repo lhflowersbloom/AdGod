@@ -157,6 +157,18 @@ export function HomePage({
           </span>
         </button>
 
+        {snapshot.wfpStatus?.lastError && (
+          <button
+            type="button"
+            className="dock-pill warn"
+            title={snapshot.wfpStatus.lastError}
+            onClick={() => onNavigate("settings")}
+          >
+            <AlertTriangle size={13} />
+            <span>{dict.home.wfpDegraded}</span>
+          </button>
+        )}
+
         {!certStatus.installed && (
           <button
             type="button"

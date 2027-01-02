@@ -175,13 +175,33 @@ impl AppState {
 
     pub fn sync_wfp(&self) -> Result<crate::system::win_wfp::WfpStatus, String> {
         let cfg = self.snapshot_settings();
+        let prev_blocked = self.wfp.applied_blocked_paths();
         let mut desired =
             crate::system::win_wfp::WfpDesiredState::from_settings(&cfg, self.dns.listening_port());
         if !desired.is_empty() {
             desired.permitted_app_paths =
                 crate::system::win_wfp::resolve_upstream_proxy_exe_paths(&cfg);
         }
-        self.wfp.sync(desired)
+        let next_blocked = desired.blocked_app_paths.clone();
+        let status = self.wfp.sync(desired)?;
+        if status.active && !next_blocked.is_empty() {
+            let newly_blocked: Vec<String> = next_blocked
+                .into_iter()
+                .filter(|path| !prev_blocked.iter().any(|p| p.eq_ignore_ascii_case(path)))
+                .collect();
+            if !newly_blocked.is_empty() {
+                let closed = crate::proxy::process_lookup::terminate_tcp_connections_for_exe_paths(
+                    &newly_blocked,
+                );
+                if closed > 0 {
+                    tracing::info!(
+                        "Closed {closed} existing IPv4 TCP connection(s) for newly blocked app(s): {:?}",
+                        newly_blocked
+                    );
+                }
+            }
+        }
+        Ok(status)
     }
 
     pub fn is_engine_loading(&self) -> bool {

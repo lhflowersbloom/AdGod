@@ -15,6 +15,7 @@ import type {
   NetworkSettings,
   OutboundProxySettings,
   PageId,
+  PendingAssistantAction,
   StatisticsBundle,
   StealthSettings,
   TempBypassEntry,
@@ -35,6 +36,9 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const logsPausedRef = useRef(false);
   const onNavigateRef = useRef(onNavigate);
   const [apps, setApps] = useState<ManagedApp[]>([]);
+  const [pendingAssistantActions, setPendingAssistantActions] = useState<
+    PendingAssistantAction[]
+  >([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [protectionTransition, setProtectionTransition] = useState<
     "enabling" | "disabling" | null
@@ -78,11 +82,21 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     }
   }, []);
 
+  const refreshPendingAssistantActions = useCallback(async () => {
+    try {
+      const list = await invoke<PendingAssistantAction[]>("get_pending_assistant_actions");
+      setPendingAssistantActions(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     refreshDashboard();
     refreshLogs();
     refreshApps();
-  }, [refreshDashboard, refreshLogs, refreshApps]);
+    refreshPendingAssistantActions();
+  }, [refreshDashboard, refreshLogs, refreshApps, refreshPendingAssistantActions]);
 
   useEffect(() => {
     logsPausedRef.current = logsPaused;
@@ -137,11 +151,42 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
       onNavigateRef.current?.(event.payload as PageId);
     });
 
+    register<PendingAssistantAction>("assistant-action-pending", (event) => {
+      const incoming = event.payload;
+      if (!incoming?.id) return;
+      setPendingAssistantActions((prev) =>
+        prev.some((item) => item.id === incoming.id) ? prev : [...prev, incoming]
+      );
+    });
+
+    register<boolean>("assistant-actions-updated", () => {
+      refreshPendingAssistantActions();
+    });
+
     return () => {
       disposed = true;
       unlisteners.forEach((u) => u());
     };
-  }, [pushToast, refreshDashboard]);
+  }, [pushToast, refreshDashboard, refreshPendingAssistantActions]);
+
+  const resolveAssistantAction = useCallback(
+    async (id: string, approve: boolean) => {
+      try {
+        await invoke("resolve_assistant_action", { id, approve });
+        setPendingAssistantActions((prev) => prev.filter((item) => item.id !== id));
+        if (approve) {
+          await refreshDashboard();
+          pushToast("已应用网页助手请求", "ok");
+        } else {
+          pushToast("已拒绝网页助手请求", "info");
+        }
+      } catch (e) {
+        setPendingAssistantActions((prev) => prev.filter((item) => item.id !== id));
+        pushToast(String(e), "err");
+      }
+    },
+    [pushToast, refreshDashboard]
+  );
 
   const toggleProtection = useCallback(
     async (enabled: boolean) => {
@@ -680,5 +725,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     importConfigBackup,
     exportDiagnostics,
     restartAsAdmin,
+    pendingAssistantActions,
+    resolveAssistantAction,
   };
 }

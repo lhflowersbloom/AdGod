@@ -12,6 +12,16 @@ pub fn is_html_response(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+fn read_bounded<R: Read>(reader: R, limit: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let max_read = (limit as u64).saturating_add(1);
+    reader.take(max_read).read_to_end(&mut out).ok()?;
+    if out.len() > limit {
+        return None;
+    }
+    Some(out)
+}
+
 pub fn decode_body(headers: &HeaderMap, raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() > MAX_INJECT_BYTES {
         return None;
@@ -22,26 +32,13 @@ pub fn decode_body(headers: &HeaderMap, raw: &[u8]) -> Option<Vec<u8>> {
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
 
-    let mut out = Vec::new();
     match encoding.as_str() {
-        "" | "identity" => return Some(raw.to_vec()),
-        "gzip" | "x-gzip" => {
-            GzDecoder::new(raw).read_to_end(&mut out).ok()?;
-        }
-        "deflate" => {
-            ZlibDecoder::new(raw).read_to_end(&mut out).ok()?;
-        }
-        "br" => {
-            brotli::Decompressor::new(raw, 4096)
-                .read_to_end(&mut out)
-                .ok()?;
-        }
-        _ => return None,
+        "" | "identity" => Some(raw.to_vec()),
+        "gzip" | "x-gzip" => read_bounded(GzDecoder::new(raw), MAX_INJECT_BYTES),
+        "deflate" => read_bounded(ZlibDecoder::new(raw), MAX_INJECT_BYTES),
+        "br" => read_bounded(brotli::Decompressor::new(raw, 4096), MAX_INJECT_BYTES),
+        _ => None,
     }
-    if out.len() > MAX_INJECT_BYTES {
-        return None;
-    }
-    Some(out)
 }
 
 pub fn build_dom_shield_script(domain_selectors: &[String]) -> String {
@@ -597,5 +594,56 @@ mod tests {
             .find(|d| d.starts_with("connect-src "))
             .expect("connect-src directive missing");
         assert_eq!(connect_dir, "connect-src https://api.example.com 'self'");
+    }
+
+    #[test]
+    fn rejects_oversized_compressed_payloads_for_gzip_deflate_and_brotli() {
+        use flate2::write::ZlibEncoder;
+
+        let chunk = b"<div>adgod-bomb-test-payload-0123456789</div>";
+        let repeat = (MAX_INJECT_BYTES + 1024 * 1024) / chunk.len() + 1;
+        let mut oversized = Vec::with_capacity(repeat * chunk.len());
+        for _ in 0..repeat {
+            oversized.extend_from_slice(chunk);
+        }
+        assert!(oversized.len() > MAX_INJECT_BYTES);
+
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+        gz_enc.write_all(&oversized).unwrap();
+        let gz = gz_enc.finish().unwrap();
+
+        let mut zlib_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib_enc.write_all(&oversized).unwrap();
+        let deflate = zlib_enc.finish().unwrap();
+
+        let mut br = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut br, 4096, 4, 22);
+            writer.write_all(&oversized).unwrap();
+        }
+
+        for (enc_name, compressed) in [("gzip", gz), ("deflate", deflate), ("br", br)] {
+            assert!(
+                compressed.len() < MAX_INJECT_BYTES,
+                "{enc_name} compressed payload should be small (got {})",
+                compressed.len()
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+            headers.insert(CONTENT_ENCODING, HeaderValue::from_static(enc_name));
+            assert!(
+                decode_body(&headers, &compressed).is_none(),
+                "{enc_name} oversized payload must be rejected by decode_body"
+            );
+
+            let selectors = vec![".ad-banner".to_string()];
+            let (out, injected) =
+                inject_into_html(&mut headers, compressed.clone(), &selectors, "", &[]);
+            assert!(!injected, "{enc_name} oversized payload must not be injected");
+            assert_eq!(
+                out, compressed,
+                "{enc_name} oversized payload must pass through unchanged"
+            );
+        }
     }
 }

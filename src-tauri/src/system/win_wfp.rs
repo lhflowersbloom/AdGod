@@ -145,6 +145,25 @@ pub struct WfpController {
     inner: Arc<Mutex<WfpInner>>,
 }
 
+fn apply_sync_error_status(has_active_session: bool, prev: &WfpStatus, err: &str) -> WfpStatus {
+    if has_active_session {
+        WfpStatus {
+            last_error: Some(format!("更新 WFP 策略失败，已保留上一份有效规则：{err}")),
+            ..prev.clone()
+        }
+    } else {
+        WfpStatus {
+            active: false,
+            rule_count: 0,
+            block_quic_active: false,
+            block_dns_bypass_active: false,
+            blocked_app_count: 0,
+            exempted_proxy_paths: Vec::new(),
+            last_error: Some(err.to_string()),
+        }
+    }
+}
+
 impl WfpController {
     pub fn new() -> Self {
         Self::default()
@@ -155,6 +174,15 @@ impl WfpController {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .status
+            .clone()
+    }
+
+    pub fn applied_blocked_paths(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .applied
+            .blocked_app_paths
             .clone()
     }
 
@@ -190,8 +218,8 @@ impl WfpController {
                 return Ok(inner.status.clone());
             }
 
-            // Drop any previous dynamic session so rules start from a clean slate.
-            inner.session.take();
+            // Build and commit the replacement dynamic session (with a fresh sublayer GUID)
+            // before dropping the previous one so failures preserve the last valid ruleset.
             match win_impl::apply_dynamic_session(&desired) {
                 Ok((handle, rule_count, exempted_proxy_paths, blocked_app_count)) => {
                     let status = WfpStatus {
@@ -203,22 +231,18 @@ impl WfpController {
                         exempted_proxy_paths,
                         last_error: None,
                     };
-                    inner.session = Some(handle);
+                    let _old_session = inner.session.replace(handle);
                     inner.applied = desired;
                     inner.status = status.clone();
                     Ok(status)
                 }
                 Err(err) => {
-                    inner.applied = WfpDesiredState::default();
-                    inner.status = WfpStatus {
-                        active: false,
-                        rule_count: 0,
-                        block_quic_active: false,
-                        block_dns_bypass_active: false,
-                        blocked_app_count: 0,
-                        exempted_proxy_paths: Vec::new(),
-                        last_error: Some(err.clone()),
-                    };
+                    let has_active_session = inner.session.is_some();
+                    if !has_active_session {
+                        inner.applied = WfpDesiredState::default();
+                    }
+                    inner.status =
+                        apply_sync_error_status(has_active_session, &inner.status, &err);
                     Err(err)
                 }
             }
@@ -281,9 +305,6 @@ mod win_impl {
     const WEIGHT_PERMIT_LAN_QUIC: u8 = 10;
     const WEIGHT_BLOCK_APP: u8 = 8;
     const WEIGHT_BLOCK_PORT: u8 = 6;
-
-    const ADGOD_WFP_SUBLAYER_GUID: GUID =
-        GUID::from_u128(0x8a5f_2d4c_9b71_4e3a_a1c8_6d2f_0e4b_91a7);
 
     const LAN_V4_CIDRS: &[([u8; 4], u8)] = &[
         ([10, 0, 0, 0], 8),
@@ -460,6 +481,7 @@ mod win_impl {
 
     fn add_filter(
         engine: HANDLE,
+        sublayer_key: GUID,
         name: &str,
         layer_key: GUID,
         permit: bool,
@@ -474,7 +496,7 @@ mod win_impl {
                 description: PWSTR::null(),
             },
             layerKey: layer_key,
-            subLayerKey: ADGOD_WFP_SUBLAYER_GUID,
+            subLayerKey: sublayer_key,
             weight: FWP_VALUE0 {
                 r#type: FWP_UINT8,
                 Anonymous: FWP_VALUE0_0 { uint8: weight },
@@ -527,11 +549,13 @@ mod win_impl {
 
         let txn = WfpTransaction::begin(handle.0)?;
 
-        // Register dedicated AdGod sublayer scoped to this dynamic session.
+        // Register dedicated AdGod sublayer with a fresh GUID per dynamic session
+        // so replacement sessions can commit before the previous session is closed.
+        let sublayer_key = GUID::from_u128(uuid::Uuid::new_v4().as_u128());
         let mut sublayer_name = to_wide_null("AdGod Network Guard");
         let mut sublayer_desc = to_wide_null("Dynamic WFP filters managed by AdGod Desktop");
         let sublayer = FWPM_SUBLAYER0 {
-            subLayerKey: ADGOD_WFP_SUBLAYER_GUID,
+            subLayerKey: sublayer_key,
             displayData: FWPM_DISPLAY_DATA0 {
                 name: PWSTR(sublayer_name.as_mut_ptr()),
                 description: PWSTR(sublayer_desc.as_mut_ptr()),
@@ -553,6 +577,7 @@ mod win_impl {
                 let mut conds = [cond_app_id(self_blob.as_ptr())];
                 add_filter(
                     handle.0,
+                    sublayer_key,
                     "AdGod Permit Self V4",
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                     true,
@@ -561,6 +586,7 @@ mod win_impl {
                 )?;
                 add_filter(
                     handle.0,
+                    sublayer_key,
                     "AdGod Permit Self V6",
                     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                     true,
@@ -583,6 +609,7 @@ mod win_impl {
                 let mut conds = [cond_app_id(blob.as_ptr())];
                 add_filter(
                     handle.0,
+                    sublayer_key,
                     "AdGod Permit Upstream Proxy V4",
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                     true,
@@ -591,6 +618,7 @@ mod win_impl {
                 )?;
                 add_filter(
                     handle.0,
+                    sublayer_key,
                     "AdGod Permit Upstream Proxy V6",
                     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                     true,
@@ -609,6 +637,7 @@ mod win_impl {
             let mut conds = [cond_v4_cidr(&mut v4)];
             add_filter(
                 handle.0,
+                sublayer_key,
                 "AdGod Permit Loopback V4",
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 true,
@@ -622,6 +651,7 @@ mod win_impl {
             let mut conds6 = [cond_v6_cidr(&mut v6)];
             add_filter(
                 handle.0,
+                sublayer_key,
                 "AdGod Permit Loopback V6",
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                 true,
@@ -645,6 +675,7 @@ mod win_impl {
                 ];
                 add_filter(
                     handle.0,
+                    sublayer_key,
                     "AdGod Permit LAN QUIC V4",
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                     true,
@@ -665,6 +696,7 @@ mod win_impl {
                 ];
                 add_filter(
                     handle.0,
+                    sublayer_key,
                     "AdGod Permit LAN QUIC V6",
                     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                     true,
@@ -680,6 +712,7 @@ mod win_impl {
             ];
             add_filter(
                 handle.0,
+                sublayer_key,
                 "AdGod Block QUIC V4",
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 false,
@@ -688,6 +721,7 @@ mod win_impl {
             )?;
             add_filter(
                 handle.0,
+                sublayer_key,
                 "AdGod Block QUIC V6",
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                 false,
@@ -710,6 +744,7 @@ mod win_impl {
                 ];
                 add_filter(
                     handle.0,
+                    sublayer_key,
                     &format!("{name} V4"),
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                     false,
@@ -718,6 +753,7 @@ mod win_impl {
                 )?;
                 add_filter(
                     handle.0,
+                    sublayer_key,
                     &format!("{name} V6"),
                     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                     false,
@@ -751,6 +787,7 @@ mod win_impl {
                 let mut conds = [cond_app_id(blob.as_ptr())];
                 add_filter(
                     handle.0,
+                    sublayer_key,
                     "AdGod Block App V4",
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                     false,
@@ -759,6 +796,7 @@ mod win_impl {
                 )?;
                 add_filter(
                     handle.0,
+                    sublayer_key,
                     "AdGod Block App V6",
                     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                     false,
@@ -906,6 +944,34 @@ mod tests {
         assert!(is_loopback_proxy_host("0.0.0.0"));
         assert!(!is_loopback_proxy_host("192.168.1.2"));
         assert!(!is_loopback_proxy_host("proxy.example.com"));
+    }
+
+    #[test]
+    fn sync_error_status_preserves_previous_active_session() {
+        let prev = WfpStatus {
+            active: true,
+            rule_count: 14,
+            block_quic_active: true,
+            block_dns_bypass_active: false,
+            blocked_app_count: 1,
+            exempted_proxy_paths: vec![r"C:\Clash\mihomo.exe".into()],
+            last_error: None,
+        };
+        let degraded = apply_sync_error_status(true, &prev, "0x80320009");
+        assert!(degraded.active);
+        assert_eq!(degraded.rule_count, 14);
+        assert!(degraded.block_quic_active);
+        assert_eq!(degraded.blocked_app_count, 1);
+        assert!(degraded
+            .last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("0x80320009") && m.contains("已保留")));
+
+        let failed = apply_sync_error_status(false, &prev, "access denied");
+        assert!(!failed.active);
+        assert_eq!(failed.rule_count, 0);
+        assert!(!failed.block_quic_active);
+        assert_eq!(failed.last_error.as_deref(), Some("access denied"));
     }
 
     #[cfg(windows)]

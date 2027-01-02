@@ -76,17 +76,35 @@ pub fn lookup_tcp_listener_processes(port: u16) -> Vec<ProcessInfo> {
     }
 }
 
+/// Best-effort termination of existing IPv4 TCP connections owned by any of the
+/// provided executable paths. Requires Administrator privileges on Windows.
+/// Returns the number of TCP rows deleted via `SetTcpEntry`.
+pub fn terminate_tcp_connections_for_exe_paths(exe_paths: &[String]) -> usize {
+    #[cfg(windows)]
+    {
+        native::terminate_ipv4_tcp_for_exe_paths(exe_paths)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_paths;
+        0
+    }
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
+    use std::collections::{HashMap, HashSet};
     use std::mem::{offset_of, size_of};
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER};
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-        MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_FIN_WAIT1,
-        MIB_TCP_STATE_FIN_WAIT2, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_CONNECTIONS,
-        TCP_TABLE_OWNER_PID_LISTENER,
+        GetExtendedTcpTable, SetTcpEntry, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+        MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_CLOSING, MIB_TCP_STATE_DELETE_TCB,
+        MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_FIN_WAIT1, MIB_TCP_STATE_FIN_WAIT2,
+        MIB_TCP_STATE_LAST_ACK, MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_SYN_RCVD,
+        MIB_TCP_STATE_SYN_SENT, TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
     };
     use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows::Win32::System::Threading::{
@@ -308,6 +326,107 @@ mod native {
         query_process_info(pid)
     }
 
+    fn is_terminable_tcp_state(state: u32) -> bool {
+        [
+            MIB_TCP_STATE_ESTAB,
+            MIB_TCP_STATE_SYN_SENT,
+            MIB_TCP_STATE_SYN_RCVD,
+            MIB_TCP_STATE_FIN_WAIT1,
+            MIB_TCP_STATE_FIN_WAIT2,
+            MIB_TCP_STATE_CLOSE_WAIT,
+            MIB_TCP_STATE_CLOSING,
+            MIB_TCP_STATE_LAST_ACK,
+        ]
+        .iter()
+        .any(|s| s.0 as u32 == state)
+    }
+
+    fn collect_terminable_v4_rows(
+        words: &[u32],
+        self_pid: u32,
+        target_paths: &HashSet<String>,
+        pid_path_cache: &mut HashMap<u32, Option<String>>,
+        mut resolve_exe: impl FnMut(u32) -> Option<String>,
+    ) -> Vec<MIB_TCPROW_LH> {
+        let Some(iter) = rows(words, size_of::<MIB_TCPROW_OWNER_PID>() / 4) else {
+            return Vec::new();
+        };
+        let mut to_close = Vec::new();
+        for chunk in iter {
+            // SAFETY: one complete SDK row, composed solely of integer fields.
+            let r = unsafe {
+                chunk
+                    .as_ptr()
+                    .cast::<MIB_TCPROW_OWNER_PID>()
+                    .read_unaligned()
+            };
+            if r.dwOwningPid == 0
+                || r.dwOwningPid == self_pid
+                || !is_terminable_tcp_state(r.dwState)
+            {
+                continue;
+            }
+            let exe_lower = pid_path_cache
+                .entry(r.dwOwningPid)
+                .or_insert_with(|| resolve_exe(r.dwOwningPid).map(|p| p.trim().to_ascii_lowercase()));
+            if exe_lower
+                .as_deref()
+                .is_some_and(|p| target_paths.contains(p))
+            {
+                to_close.push(MIB_TCPROW_LH {
+                    Anonymous: MIB_TCPROW_LH_0 {
+                        dwState: MIB_TCP_STATE_DELETE_TCB.0 as u32,
+                    },
+                    dwLocalAddr: r.dwLocalAddr,
+                    dwLocalPort: r.dwLocalPort,
+                    dwRemoteAddr: r.dwRemoteAddr,
+                    dwRemotePort: r.dwRemotePort,
+                });
+            }
+        }
+        to_close
+    }
+
+    pub(super) fn terminate_ipv4_tcp_for_exe_paths(exe_paths: &[String]) -> usize {
+        let target_paths: HashSet<String> = exe_paths
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if target_paths.is_empty() {
+            return 0;
+        }
+        let Some(words) = fetch(|buf, bytes| unsafe {
+            GetExtendedTcpTable(
+                Some(buf.as_mut_ptr().cast()),
+                bytes,
+                false,
+                AF_INET.0.into(),
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            )
+        }) else {
+            return 0;
+        };
+        let self_pid = std::process::id();
+        let mut cache = HashMap::new();
+        let rows_to_close = collect_terminable_v4_rows(
+            &words,
+            self_pid,
+            &target_paths,
+            &mut cache,
+            |pid| query_process_info(pid).map(|info| info.exe_path),
+        );
+        let mut closed = 0usize;
+        for row in &rows_to_close {
+            let status = unsafe { SetTcpEntry(row) };
+            if status == 0 {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -441,6 +560,48 @@ mod native {
                     "expected self pid {self_pid} in {pids:?} for {addr} (port {port})"
                 );
             }
+        }
+
+        #[test]
+        fn collect_terminable_v4_rows_skips_listen_and_self_pid() {
+            let mut words = [0u32; 1 + 6 * 3];
+            words[0] = 3;
+            // Row 0: LISTEN pid=200 (must skip)
+            words[1] = MIB_TCP_STATE_LISTEN.0 as u32;
+            words[2] = u32::from_ne_bytes([127, 0, 0, 1]);
+            words[3] = 8080u16.to_be().into();
+            words[6] = 200;
+            // Row 1: ESTAB self_pid=100 (must skip)
+            words[7] = MIB_TCP_STATE_ESTAB.0 as u32;
+            words[8] = u32::from_ne_bytes([10, 0, 0, 2]);
+            words[9] = 50000u16.to_be().into();
+            words[10] = u32::from_ne_bytes([1, 1, 1, 1]);
+            words[11] = 443u16.to_be().into();
+            words[12] = 100;
+            // Row 2: ESTAB pid=200 target match (must collect)
+            words[13] = MIB_TCP_STATE_ESTAB.0 as u32;
+            words[14] = u32::from_ne_bytes([10, 0, 0, 2]);
+            words[15] = 50001u16.to_be().into();
+            words[16] = u32::from_ne_bytes([93, 184, 216, 34]);
+            words[17] = 443u16.to_be().into();
+            words[18] = 200;
+
+            let mut targets = HashSet::new();
+            targets.insert(r"c:\apps\blocked.exe".to_string());
+            let mut cache = HashMap::new();
+            let collected = collect_terminable_v4_rows(&words, 100, &targets, &mut cache, |pid| {
+                if pid == 200 || pid == 100 {
+                    Some(r"C:\Apps\Blocked.exe".to_string())
+                } else {
+                    None
+                }
+            });
+            assert_eq!(collected.len(), 1);
+            assert_eq!(collected[0].dwLocalPort, 50001u16.to_be() as u32);
+            assert_eq!(
+                unsafe { collected[0].Anonymous.dwState },
+                MIB_TCP_STATE_DELETE_TCB.0 as u32
+            );
         }
     }
 }

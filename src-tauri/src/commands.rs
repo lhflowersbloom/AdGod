@@ -1598,6 +1598,22 @@ pub(crate) fn build_diagnostics_json(st: &AppState) -> serde_json::Value {
 }
 
 #[tauri::command]
+pub fn get_pending_assistant_actions() -> Vec<crate::proxy::assistant::PendingAssistantAction> {
+    crate::proxy::assistant::list_pending_actions()
+}
+
+#[tauri::command]
+pub async fn resolve_assistant_action(
+    state: State<'_, AppState>,
+    id: String,
+    approve: bool,
+) -> Result<serde_json::Value, String> {
+    let st = state.inner().clone();
+    run_blocking(move || crate::proxy::assistant::resolve_pending_action(&st.proxy_ctx, &id, approve))
+        .await
+}
+
+#[tauri::command]
 pub async fn export_diagnostics(
     state: State<'_, AppState>,
     target_path: String,

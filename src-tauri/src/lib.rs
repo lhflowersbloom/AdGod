@@ -467,6 +467,8 @@ pub fn run() {
             commands::test_upstream_proxy,
             commands::export_config_backup,
             commands::import_config_backup,
+            commands::get_pending_assistant_actions,
+            commands::resolve_assistant_action,
             commands::export_diagnostics,
             commands::restart_as_admin,
         ])

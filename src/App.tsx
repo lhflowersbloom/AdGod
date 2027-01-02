@@ -7,6 +7,7 @@ import type { PageId } from "./types/ipc";
 import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
 import { ToastHost } from "./components/ToastHost";
+import { AssistantConfirmModal } from "./components/AssistantConfirmModal";
 import { HomePage } from "./pages/HomePage";
 import { ProtectionPage } from "./pages/ProtectionPage";
 import { StatisticsPage } from "./pages/StatisticsPage";
@@ -286,6 +287,11 @@ export function App() {
       </div>
 
       <ToastHost toasts={rg.toasts} />
+      <AssistantConfirmModal
+        dict={dict}
+        actions={rg.pendingAssistantActions}
+        onResolve={rg.resolveAssistantAction}
+      />
     </div>
   );
 }

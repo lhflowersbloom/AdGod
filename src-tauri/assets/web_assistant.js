@@ -14,6 +14,11 @@
   const _fetch = typeof window.fetch === "function" ? window.fetch.bind(window) : null;
   const _cs = document.currentScript;
   const _nonce = (_cs && (_cs.nonce || _cs.getAttribute("nonce"))) || "";
+  if (_cs && _cs.parentNode) {
+    try {
+      _cs.parentNode.removeChild(_cs);
+    } catch (_) {}
+  }
   const ENDPOINT = "/__adgod_assistant";
   const HOST_ID = "adgod-assistant-host";
   const PICKER_ID = "adgod-picker-host";
@@ -32,6 +37,7 @@
         openDesktop: "Open AdGod desktop",
         hideSession: "Hide for this tab",
         reloading: "Updated, reloading...",
+        confirmInDesktop: "Please confirm this change in AdGod desktop",
         ruleSaved: "Rule saved & applied",
         reqFailed: "Action failed",
         pickerTitle: "AdGod Element Picker",
@@ -59,6 +65,7 @@
         openDesktop: "打开 AdGod 桌面端",
         hideSession: "本次会话隐藏图标",
         reloading: "已更新，正在刷新页面…",
+        confirmInDesktop: "请在 AdGod 桌面端确认此修改",
         ruleSaved: "规则已保存并热重载",
         reqFailed: "操作失败",
         pickerTitle: "AdGod 元素选择器",
@@ -607,8 +614,12 @@
         blockDomain: domainCheck.checked && info.iframeOriginHost ? info.iframeOriginHost : null,
       });
       if (res && res.ok) {
-        state.userRulesCount += Number(res.rulesAdded) || 0;
-        showToast(T.ruleSaved, false);
+        if (res.pending || res.requiresDesktopConfirm) {
+          showToast(T.confirmInDesktop, false);
+        } else {
+          state.userRulesCount += Number(res.rulesAdded) || 0;
+          showToast(T.ruleSaved, false);
+        }
       } else {
         showToast(T.reqFailed + (res && res.error ? ": " + res.error : ""), true);
       }
@@ -804,10 +815,15 @@
     toggleBtn.addEventListener("click", async function () {
       const res = await api({ action: "toggle_allowlist" });
       if (res && res.ok) {
-        state.allowlisted = Boolean(res.allowlisted);
-        render();
-        showToast(T.reloading, false);
-        setTimeout(function () { location.reload(); }, 260);
+        if (res.pending || res.requiresDesktopConfirm) {
+          setOpen(false);
+          showToast(T.confirmInDesktop, false);
+        } else {
+          state.allowlisted = Boolean(res.allowlisted);
+          render();
+          showToast(T.reloading, false);
+          setTimeout(function () { location.reload(); }, 260);
+        }
       } else {
         showToast(T.reqFailed + (res && res.error ? ": " + res.error : ""), true);
       }
