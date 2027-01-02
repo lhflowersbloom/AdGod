@@ -300,19 +300,46 @@ function buildDomCheckExpression(site) {
       })()`;
 }
 
+const DEVTOOLS_WAIT_MS = 45000;
+const STDERR_TAIL_LINES = 40;
+
 async function waitForDevToolsWs(browserProc, userDataDir) {
   const portFile = path.join(userDataDir, 'DevToolsActivePort');
   let fromStderr = null;
+  let exitInfo = null;
+  let spawnError = null;
+  const stderrTail = [];
   const rl = readline.createInterface({ input: browserProc.stderr });
   rl.on('line', (line) => {
+    stderrTail.push(line);
+    if (stderrTail.length > STDERR_TAIL_LINES) stderrTail.shift();
     const m = line.match(/DevTools listening on (ws:\/\/\S+)/);
     if (m) fromStderr = m[1];
   });
-  const deadline = Date.now() + 15000;
+  browserProc.once('exit', (code, signal) => {
+    exitInfo = { code, signal };
+  });
+  browserProc.once('error', (err) => {
+    spawnError = err;
+  });
+  const describeFailure = (reason) => {
+    const stderr = stderrTail.length ? stderrTail.join('\n') : '(empty)';
+    const status = spawnError
+      ? `spawn error: ${spawnError.message}`
+      : exitInfo
+        ? `process exited (code ${exitInfo.code}, signal ${exitInfo.signal})`
+        : 'process still running';
+    return `${reason} [${status}] Browser stderr (last ${STDERR_TAIL_LINES} lines):\n${stderr}`;
+  };
+  const deadline = Date.now() + DEVTOOLS_WAIT_MS;
   while (Date.now() < deadline) {
     if (fromStderr) {
       rl.close();
       return fromStderr;
+    }
+    if (spawnError) {
+      rl.close();
+      throw new Error(describeFailure(`Failed to start browser for DevTools: ${spawnError.message}`));
     }
     if (fs.existsSync(portFile)) {
       const content = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/);
@@ -324,7 +351,7 @@ async function waitForDevToolsWs(browserProc, userDataDir) {
     await sleep(100);
   }
   rl.close();
-  throw new Error('Timed out waiting for DevTools URL or DevToolsActivePort');
+  throw new Error(describeFailure(`Timed out after ${DEVTOOLS_WAIT_MS / 1000}s waiting for DevTools URL or DevToolsActivePort`));
 }
 
 async function findPageTargetWs(browserWsUrl) {
