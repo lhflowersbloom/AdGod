@@ -215,9 +215,6 @@ export function App() {
           {activePage === "filtering-log" && (
             <FilteringLogPage
               dict={dict}
-              logs={rg.logs}
-              paused={rg.logsPaused}
-              onTogglePause={() => rg.setLogsPaused((p) => !p)}
               onClear={rg.clearLogs}
               onQuickRule={rg.addQuickRule}
               onBack={() => navigate("statistics")}

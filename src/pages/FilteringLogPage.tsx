@@ -3,12 +3,14 @@ import { Pause, Play, Search, Trash2, ScrollText, ChevronLeft } from "lucide-rea
 import type { Dict } from "../i18n/zh-CN";
 import type { FilterLogEvent } from "../types/ipc";
 import { RequestDetailDialog } from "../components/RequestDetailDialog";
+import {
+  setFilterLogsPaused,
+  useFilterLogs,
+  useFilterLogsPaused,
+} from "../store/filterLogStore";
 
 interface FilteringLogPageProps {
   dict: Dict;
-  logs: FilterLogEvent[];
-  paused: boolean;
-  onTogglePause: () => void;
   onClear: () => void;
   onQuickRule: (rule: string, comment?: string) => void;
   onBack?: () => void;
@@ -21,13 +23,12 @@ const OVERSCAN = 12;
 
 export function FilteringLogPage({
   dict,
-  logs,
-  paused,
-  onTogglePause,
   onClear,
   onQuickRule,
   onBack,
 }: FilteringLogPageProps) {
+  const logs = useFilterLogs();
+  const paused = useFilterLogsPaused();
   const [filter, setFilter] = useState<LogFilter>("all");
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<FilterLogEvent | null>(null);
@@ -135,7 +136,7 @@ export function FilteringLogPage({
           <button
             type="button"
             className={`btn btn-sm${paused ? " btn-primary" : ""}`}
-            onClick={onTogglePause}
+            onClick={() => setFilterLogsPaused(!paused)}
           >
             {paused ? <Play size={14} /> : <Pause size={14} />}
             {paused ? dict.log.resume : dict.log.pause}

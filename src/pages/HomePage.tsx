@@ -15,6 +15,7 @@ import type { Dict } from "../i18n/zh-CN";
 import type { AppUpdateInfo, DashboardSnapshot, PageId } from "../types/ipc";
 import { formatBytes, formatNumber } from "../types/ipc";
 import { FluentToggle } from "../components/FluentToggle";
+import { useLiveStats } from "../store/statsStore";
 
 interface HomePageProps {
   dict: Dict;
@@ -38,7 +39,9 @@ export function HomePage({
   onNavigate,
 }: HomePageProps) {
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(null);
-  const { settings, certStatus, stats24h, chainedUpstream } = snapshot;
+  const liveStats = useLiveStats();
+  const { settings, certStatus, chainedUpstream } = snapshot;
+  const stats24h = liveStats ?? snapshot.stats24h;
   const ov = stats24h.overview;
   const protectedOn = settings.protectionEnabled;
   const showUpdate =

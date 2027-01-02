@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import {
+  appendFilterLogBatch,
+  clearStoredFilterLogs,
+  replaceFilterLogs,
+} from "../store/filterLogStore";
+import { publishLiveStats } from "../store/statsStore";
 import type {
   AppSettings,
   AppUpdateInfo,
@@ -37,9 +43,6 @@ export interface ToastMessage {
 
 export function useAdGod(onNavigate?: (page: PageId) => void) {
   const [dashboard, setDashboard] = useState<DashboardSnapshot | null>(null);
-  const [logs, setLogs] = useState<FilterLogEvent[]>([]);
-  const [logsPaused, setLogsPaused] = useState(false);
-  const logsPausedRef = useRef(false);
   const onNavigateRef = useRef(onNavigate);
   const [apps, setApps] = useState<ManagedApp[]>([]);
   const [pendingAssistantActions, setPendingAssistantActions] = useState<
@@ -64,16 +67,21 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     }, 3200);
   }, []);
 
+  const applyDashboard = useCallback((snap: DashboardSnapshot) => {
+    setDashboard(snap);
+    publishLiveStats(snap.stats24h);
+  }, []);
+
   const refreshDashboard = useCallback(async () => {
     try {
       const snap = await invoke<DashboardSnapshot>("get_dashboard_state");
-      setDashboard(snap);
+      applyDashboard(snap);
     } catch (e) {
       pushToast(String(e), "err");
     } finally {
       setLoading(false);
     }
-  }, [pushToast]);
+  }, [applyDashboard, pushToast]);
 
   const refreshApps = useCallback(async () => {
     try {
@@ -87,7 +95,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const refreshLogs = useCallback(async () => {
     try {
       const list = await invoke<FilterLogEvent[]>("get_filtering_logs", { limit: 600 });
-      setLogs(list);
+      replaceFilterLogs(list);
     } catch {
       // ignore
     }
@@ -215,10 +223,6 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   }, [loadProxyAuth, dashboard?.settings.outboundProxy.manualProxy]);
 
   useEffect(() => {
-    logsPausedRef.current = logsPaused;
-  }, [logsPaused]);
-
-  useEffect(() => {
     onNavigateRef.current = onNavigate;
   }, [onNavigate]);
 
@@ -233,17 +237,11 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     };
 
     register<FilterLogEvent[]>("filtering-log-batch", (event) => {
-      if (logsPausedRef.current) return;
-      const incoming = event.payload;
-      if (!incoming || incoming.length === 0) return;
-      setLogs((prev) => {
-        const merged = [...[...incoming].reverse(), ...prev];
-        return merged.length > 2000 ? merged.slice(0, 2000) : merged;
-      });
+      appendFilterLogBatch(event.payload);
     });
 
     register<StatisticsBundle>("stats-tick", (event) => {
-      setDashboard((prev) => (prev ? { ...prev, stats24h: event.payload } : prev));
+      publishLiveStats(event.payload);
     });
 
     register<boolean>("protection-changed", () => {
@@ -310,7 +308,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
       setProtectionTransition(enabled ? "enabling" : "disabling");
       try {
         const snap = await invoke<DashboardSnapshot>("toggle_protection", { enabled });
-        setDashboard(snap);
+        applyDashboard(snap);
         pushToast(enabled ? "系统保护已开启" : "系统保护已暂停", "ok");
       } catch (e) {
         pushToast(String(e), "err");
@@ -336,7 +334,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const toggleSubscription = useCallback(
     async (id: string, enabled: boolean) => {
       const snap = await invoke<DashboardSnapshot>("toggle_subscription", { id, enabled });
-      setDashboard(snap);
+      applyDashboard(snap);
     },
     []
   );
@@ -345,7 +343,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     async (name: string, url: string, category: FilterCategory) => {
       try {
         const snap = await invoke<DashboardSnapshot>("add_subscription", { name, url, category });
-        setDashboard(snap);
+        applyDashboard(snap);
         pushToast("订阅已添加", "ok");
       } catch (e) {
         pushToast(String(e), "err");
@@ -356,24 +354,24 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
 
   const removeSubscription = useCallback(async (id: string) => {
     const snap = await invoke<DashboardSnapshot>("remove_subscription", { id });
-    setDashboard(snap);
+    applyDashboard(snap);
   }, []);
 
   const updateAllFilters = useCallback(async () => {
     const snap = await invoke<DashboardSnapshot>("update_all_filters");
-    setDashboard(snap);
+    applyDashboard(snap);
     pushToast("规则订阅检查完成", "ok");
   }, [pushToast]);
 
   const updateSingleFilter = useCallback(async (id: string) => {
     const snap = await invoke<DashboardSnapshot>("update_single_filter", { id });
-    setDashboard(snap);
+    applyDashboard(snap);
   }, []);
 
   const saveUserRules = useCallback(
     async (rules: UserRuleEntry[]) => {
       const snap = await invoke<DashboardSnapshot>("save_user_rules", { rules });
-      setDashboard(snap);
+      applyDashboard(snap);
       pushToast("用户规则已保存并热重载", "ok");
     },
     [pushToast]
@@ -386,7 +384,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
           rule,
           comment: comment ?? null,
         });
-        setDashboard(snap);
+        applyDashboard(snap);
         pushToast("已添加规则并热重载引擎", "ok");
       } catch (e) {
         pushToast(String(e), "err");
@@ -398,7 +396,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const saveAllowlist = useCallback(
     async (allowlist: string[], inverted: boolean) => {
       const snap = await invoke<DashboardSnapshot>("save_allowlist", { allowlist, inverted });
-      setDashboard(snap);
+      applyDashboard(snap);
       pushToast("白名单已更新", "ok");
     },
     [pushToast]
@@ -406,12 +404,12 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
 
   const setAdBlockerEnabled = useCallback(async (enabled: boolean) => {
     const snap = await invoke<DashboardSnapshot>("set_ad_blocker_enabled", { enabled });
-    setDashboard(snap);
+    applyDashboard(snap);
   }, []);
 
   const updateStealth = useCallback(async (stealth: StealthSettings) => {
     const snap = await invoke<DashboardSnapshot>("update_stealth_settings", { stealth });
-    setDashboard(snap);
+    applyDashboard(snap);
   }, []);
 
   const updateBrowsingSecurity = useCallback(
@@ -419,7 +417,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
       const snap = await invoke<DashboardSnapshot>("update_browsing_security", {
         browsingSecurity,
       });
-      setDashboard(snap);
+      applyDashboard(snap);
     },
     []
   );
@@ -427,7 +425,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const updateThreatList = useCallback(async () => {
     try {
       const snap = await invoke<DashboardSnapshot>("update_threat_list");
-      setDashboard(snap);
+      applyDashboard(snap);
       pushToast("威胁库已更新", "ok");
     } catch (e) {
       pushToast(String(e), "err");
@@ -447,7 +445,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const updateDns = useCallback(async (dns: DnsSettings) => {
     try {
       const snap = await invoke<DashboardSnapshot>("update_dns_settings", { dns });
-      setDashboard(snap);
+      applyDashboard(snap);
     } catch (e) {
       pushToast(String(e), "err");
     }
@@ -470,7 +468,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const addCustomDns = useCallback(
     async (server: DnsServerPreset) => {
       const snap = await invoke<DashboardSnapshot>("add_custom_dns_server", { server });
-      setDashboard(snap);
+      applyDashboard(snap);
       pushToast("已添加自定义 DNS", "ok");
     },
     [pushToast]
@@ -485,7 +483,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const applySystemDnsPort53 = useCallback(async () => {
     try {
       const snap = await invoke<DashboardSnapshot>("apply_system_dns_port53");
-      setDashboard(snap);
+      applyDashboard(snap);
       pushToast("系统 DNS 已指向 127.0.0.1 和 ::1（端口 53）", "ok");
     } catch (e) {
       pushToast(String(e), "err");
@@ -496,7 +494,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const restoreSystemDns = useCallback(async () => {
     try {
       const snap = await invoke<DashboardSnapshot>("restore_system_dns");
-      setDashboard(snap);
+      applyDashboard(snap);
       pushToast("已按备份恢复仍由 AdGod 管理的 DNS 设置", "ok");
     } catch (e) {
       pushToast(String(e), "err");
@@ -578,7 +576,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     async (network: NetworkSettings) => {
       try {
         const snap = await invoke<DashboardSnapshot>("update_network_settings", { network });
-        setDashboard(snap);
+        applyDashboard(snap);
       } catch (e) {
         pushToast(String(e), "err");
       }
@@ -589,7 +587,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const emergencyResetProxy = useCallback(async () => {
     try {
       const snap = await invoke<DashboardSnapshot>("emergency_reset_proxy");
-      setDashboard(snap);
+      applyDashboard(snap);
       pushToast("Windows 系统代理已紧急重置为直连", "ok");
     } catch (e) {
       pushToast(String(e), "err");
@@ -600,7 +598,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     async (outboundProxy: OutboundProxySettings) => {
       try {
         const snap = await invoke<DashboardSnapshot>("update_outbound_proxy", { outboundProxy });
-        setDashboard(snap);
+        applyDashboard(snap);
       } catch (e) {
         pushToast(String(e), "err");
       }
@@ -727,7 +725,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
 
   const clearLogs = useCallback(async () => {
     await invoke("clear_filtering_logs");
-    setLogs([]);
+    clearStoredFilterLogs();
   }, []);
 
   const getStatistics = useCallback(
@@ -757,7 +755,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     async (sourcePath: string) => {
       try {
         const res = await invoke<ConfigImportResult>("import_config_backup", { sourcePath });
-        setDashboard(res.snapshot);
+        applyDashboard(res.snapshot);
         await refreshApps();
         pushToast(
           `配置已导入（${res.userRulesCount} 条规则、${res.allowlistCount} 条白名单、${res.appsCount} 个应用），旧配置已自动备份`,
@@ -785,7 +783,7 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
   const reclaimSystemProxy = useCallback(async () => {
     try {
       const snap = await invoke<DashboardSnapshot>("reclaim_system_proxy");
-      setDashboard(snap);
+      applyDashboard(snap);
       pushToast("已重新接管系统代理并串联上游", "ok");
     } catch (e) {
       pushToast(String(e), "err");
@@ -805,9 +803,6 @@ export function useAdGod(onNavigate?: (page: PageId) => void) {
     dashboard,
     loading,
     protectionTransition,
-    logs,
-    logsPaused,
-    setLogsPaused,
     apps,
     toasts,
     pushToast,
